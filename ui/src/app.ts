@@ -184,6 +184,8 @@ const state = {
   activeTab: "plugins" as TabId,
   search: "",
   statusFilter: "all" as StatusFilter,
+  mcpPluginFilter: "all" as string,
+  skillPluginFilter: "all" as string,
   busyKey: null as string | null,
   updateBusy: false,
   updateCheckTriggered: false,
@@ -421,6 +423,64 @@ async function copyText(text: string, label: string): Promise<void> {
   }
 }
 
+function getPluginFilterOptions(
+  tab: "mcps" | "skills",
+  snap: Snapshot
+): Array<{ value: string; label: string }> {
+  const groups = new Map<string, { dir: string; displayName: string; count: number }>();
+  const items = tab === "mcps" ? snap.bundledMcps : snap.bundledSkills;
+  for (const item of items) {
+    const existing = groups.get(item.pluginDir);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      groups.set(item.pluginDir, {
+        dir: item.pluginDir,
+        displayName: item.pluginDisplayName || item.pluginDir,
+        count: 1,
+      });
+    }
+  }
+  const sortedPlugins = Array.from(groups.values()).sort((a, b) => {
+    const cmp = a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase());
+    return cmp !== 0 ? cmp : a.dir.localeCompare(b.dir);
+  });
+
+  if (tab === "mcps") {
+    return [
+      { value: "all", label: `全部插件 / 来源（${snap.standaloneMcps.length + snap.bundledMcps.length}）` },
+      { value: "__standalone__", label: `仅独立 MCP（${snap.standaloneMcps.length}）` },
+      ...sortedPlugins.map((p) => ({
+        value: `plugin:${p.dir}`,
+        label: `插件：${p.displayName}（${p.count}）`,
+      })),
+    ];
+  }
+
+  return [
+    { value: "all", label: `全部插件 / 来源（${snap.bundledSkills.length + snap.standaloneSkills.length}）` },
+    { value: "__standalone__", label: `仅独立散装 Skills（${snap.standaloneSkills.length}）` },
+    ...sortedPlugins.map((p) => ({
+      value: `plugin:${p.dir}`,
+      label: `插件：${p.displayName}（${p.count}）`,
+    })),
+  ];
+}
+
+function resolveActivePluginFilter(tab: "mcps" | "skills", snap: Snapshot): string {
+  const options = getPluginFilterOptions(tab, snap);
+  const current = tab === "mcps" ? state.mcpPluginFilter : state.skillPluginFilter;
+  if (options.some((opt) => opt.value === current)) {
+    return current;
+  }
+  if (tab === "mcps") {
+    state.mcpPluginFilter = "all";
+  } else {
+    state.skillPluginFilter = "all";
+  }
+  return "all";
+}
+
 function matchesSearchAndStatus(parts: string[], enabled: boolean): boolean {
   if (state.statusFilter === "on" && !enabled) return false;
   if (state.statusFilter === "off" && enabled) return false;
@@ -513,15 +573,24 @@ function renderPluginsTab(snap: Snapshot): string {
 }
 
 function renderMcpsTab(snap: Snapshot): string {
+  const filterVal = resolveActivePluginFilter("mcps", snap);
+  const isStandaloneOnly = filterVal === "__standalone__";
+  const selectedPluginDir = filterVal.startsWith("plugin:") ? filterVal.slice(7) : "";
+
   const standalone = snap.standaloneMcps.filter((m) =>
     matchesSearchAndStatus(
       [m.name, m.displayName || "", m.description || "", m.target, m.scope, m.transport, ...(m.toolSummaries || [])],
       !m.disabled
     )
   );
-  const bundled = snap.bundledMcps.filter((m) =>
-    matchesSearchAndStatus([m.name, m.fullName, m.pluginDisplayName, m.pluginDir], m.enabled)
+  const bundled = snap.bundledMcps.filter(
+    (m) =>
+      (!selectedPluginDir || m.pluginDir === selectedPluginDir) &&
+      matchesSearchAndStatus([m.name, m.fullName, m.pluginDisplayName, m.pluginDir], m.enabled)
   );
+  const selectedPluginName = selectedPluginDir
+    ? snap.bundledMcps.find((m) => m.pluginDir === selectedPluginDir)?.pluginDisplayName || selectedPluginDir
+    : "";
 
   const standaloneHtml = `
     <div class="section-head">
@@ -593,9 +662,13 @@ function renderMcpsTab(snap: Snapshot): string {
     }
   `;
 
+  const bundledSectionTitle = selectedPluginDir
+    ? `插件「${esc(selectedPluginName)}」内置 MCP 服务（${bundled.length} 项）`
+    : `插件内置 MCP 服务（随所属插件统一开关，${bundled.length} 项）`;
+
   const bundledHtml = `
     <div class="section-head">
-      <span class="section-title">插件内置 MCP 服务（随所属插件统一开关，${bundled.length} 项）</span>
+      <span class="section-title">${bundledSectionTitle}</span>
     </div>
     ${
       bundled.length
@@ -634,20 +707,35 @@ function renderMcpsTab(snap: Snapshot): string {
     }
   `;
 
+  if (isStandaloneOnly) return standaloneHtml;
+  if (selectedPluginDir) return bundledHtml;
   return `${standaloneHtml}${bundledHtml}`;
 }
 
 function renderSkillsTab(snap: Snapshot): string {
-  const bundled = snap.bundledSkills.filter((s) =>
-    matchesSearchAndStatus([s.name, s.description, s.pluginDisplayName, s.pluginDir], s.enabled)
+  const filterVal = resolveActivePluginFilter("skills", snap);
+  const isStandaloneOnly = filterVal === "__standalone__";
+  const selectedPluginDir = filterVal.startsWith("plugin:") ? filterVal.slice(7) : "";
+
+  const bundled = snap.bundledSkills.filter(
+    (s) =>
+      (!selectedPluginDir || s.pluginDir === selectedPluginDir) &&
+      matchesSearchAndStatus([s.name, s.description, s.pluginDisplayName, s.pluginDir], s.enabled)
   );
   const standalone = snap.standaloneSkills.filter((s) =>
     matchesSearchAndStatus([s.name, s.description, s.scope, s.path], true)
   );
+  const selectedPluginName = selectedPluginDir
+    ? snap.bundledSkills.find((s) => s.pluginDir === selectedPluginDir)?.pluginDisplayName || selectedPluginDir
+    : "";
+
+  const bundledSectionTitle = selectedPluginDir
+    ? `插件「${esc(selectedPluginName)}」内置 Skills（${bundled.length} 项）`
+    : `插件内置 Skills（随所属插件统一开关，${bundled.length} 项）`;
 
   const bundledHtml = `
     <div class="section-head">
-      <span class="section-title">插件内置 Skills（随所属插件统一开关，${bundled.length} 项）</span>
+      <span class="section-title">${bundledSectionTitle}</span>
     </div>
     ${
       bundled.length
@@ -715,6 +803,8 @@ function renderSkillsTab(snap: Snapshot): string {
     }
   `;
 
+  if (isStandaloneOnly) return standaloneHtml;
+  if (selectedPluginDir) return bundledHtml;
   return `${bundledHtml}${standaloneHtml}`;
 }
 
@@ -924,12 +1014,31 @@ function render(): void {
   const s = snap.summary;
   const currentVer = snap.pluginVersion || "0.2.2";
   const u = state.updateInfo;
+  const pluginFilterHtml =
+    state.activeTab === "mcps" || state.activeTab === "skills"
+      ? (() => {
+          const activeFilter = resolveActivePluginFilter(state.activeTab, snap);
+          const opts = getPluginFilterOptions(state.activeTab, snap);
+          return `
+            <select id="plugin-filter-select" class="filter-select" aria-label="按插件筛选">
+              ${opts
+                .map(
+                  (opt) =>
+                    `<option value="${esc(opt.value)}" ${opt.value === activeFilter ? "selected" : ""}>${esc(opt.label)}</option>`
+                )
+                .join("")}
+            </select>
+          `;
+        })()
+      : "";
+
   const searchBarHtml =
     state.activeTab === "settings"
       ? ""
       : `
       <div class="toolbar">
         <input id="search-box" class="search-input" type="search" value="${esc(state.search)}" placeholder="搜索名称、目录、技能或 MCP…" />
+        ${pluginFilterHtml}
         <div class="filter-group">
           <button type="button" class="chip-btn ${state.statusFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部</button>
           <button type="button" class="chip-btn ${state.statusFilter === "on" ? "active" : ""}" data-action="set-filter" data-filter="on">已开启</button>
@@ -1087,6 +1196,13 @@ document.addEventListener("input", (ev) => {
 document.addEventListener("change", (ev) => {
   const target = ev.target as HTMLElement | null;
   if (!target) return;
+  if (target.id === "plugin-filter-select") {
+    const val = (target as HTMLSelectElement).value || "all";
+    if (state.activeTab === "mcps") state.mcpPluginFilter = val;
+    else if (state.activeTab === "skills") state.skillPluginFilter = val;
+    render();
+    return;
+  }
   if (target.id === "test-mode") {
     state.testMode = (target as HTMLSelectElement).value as "auto" | "native" | "classifier";
     return;

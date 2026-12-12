@@ -1198,6 +1198,9 @@ class RouterTests(unittest.TestCase):
             self.assertIn("workspace_paths", res_read["text"])
             self.assertIn("router_check_update", res_read["text"])
             self.assertIn("router_apply_update", res_read["text"])
+            self.assertIn("plugin-filter-select", res_read["text"])
+            self.assertIn("mcpPluginFilter", res_read["text"])
+            self.assertIn("skillPluginFilter", res_read["text"])
             self.assertIn('step="0.01"', res_read["text"])
             self.assertNotIn("bundle not found", res_read["text"])
 
