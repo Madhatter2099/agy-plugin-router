@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="routerGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer rounded badge with ~10% margin -->
+  <rect x="14" y="14" width="100" height="100" rx="22" stroke="url(#routerGrad)" stroke-width="6" fill="url(#routerGrad)" fill-opacity="0.12"/>
+  <!-- Routing paths from left input node to three output nodes -->
+  <path d="M36 64 H56 C66 64 68 38 78 38 H88" stroke="#4F46E5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M36 64 H88" stroke="#0D9488" stroke-width="6" stroke-linecap="round"/>
+  <path d="M36 64 H56 C66 64 68 90 78 90 H88" stroke="#4F46E5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.7"/>
+  <!-- Input hub node -->
+  <circle cx="34" cy="64" r="9" fill="#4F46E5" stroke="#FFFFFF" stroke-width="2.5"/>
+  <!-- Target plugin nodes -->
+  <circle cx="92" cy="38" r="8" fill="#4F46E5" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="92" cy="64" r="9" fill="#0D9488" stroke="#FFFFFF" stroke-width="2.5"/>
+  <circle cx="92" cy="90" r="8" fill="#6366F1" stroke="#FFFFFF" stroke-width="2.5"/>
+</svg>

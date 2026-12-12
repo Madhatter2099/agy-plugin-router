@@ -1,0 +1,16 @@
+{
+  "name": "agy-plugin-router",
+  "displayName": "Plugin Router",
+  "version": "0.1.0",
+  "description": "Automatic on-demand router for disabled Antigravity plugins: discovers disabled plugins live, prompts with clickable links, and prevents silent workarounds in zero-config Native mode or optional Classifier mode.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit my installed plugins and show which heavy ones are enabled or disabled",
+    "Test how Plugin Router routes a sample prompt against my disabled plugins",
+    "Configure Plugin Router Classifier mode with Gemini, OpenAI-compatible API, or Ollama"
+  ],
+  "author": {
+    "name": "Ni0kk",
+    "url": "https://github.com/Ni0kk-BOT2099"
+  }
+}

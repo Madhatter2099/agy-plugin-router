@@ -1,0 +1,31 @@
+{
+  "agy-plugin-router": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/session_start.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/pre_invocation.py",
+        "timeout": 6
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|search_web|invoke_subagent|.*question.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/pre_tool_use.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
