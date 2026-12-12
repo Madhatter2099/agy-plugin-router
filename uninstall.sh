@@ -29,6 +29,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -d "$TARGET_DIR" ]; then
+  if [ ! -f "$TARGET_DIR/plugin.json" ] || ! grep -q '"agy-plugin-router"' "$TARGET_DIR/plugin.json"; then
+    echo "Error: refusing to remove directory that is not agy-plugin-router: $TARGET_DIR" >&2
+    exit 1
+  fi
   rm -rf "$TARGET_DIR"
   echo "Removed agy-plugin-router from: $TARGET_DIR"
 else

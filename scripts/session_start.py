@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SessionStart hook: discovers disabled plugins and seeds Mode A or Mode B state."""
+"""SessionStart hook: discovers disabled plugins & standalone MCPs and seeds Mode A/B state."""
 
 from __future__ import annotations
 
@@ -11,15 +11,22 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from lib.config import load_config, resolve_runtime_mode
-from lib.inventory import build_native_instruction, discover_plugins
-from lib.state import get_conv_state, get_state_path, load_state, save_state
+from lib.config import load_effective_config, resolve_runtime_mode
+from lib.inventory import build_native_instruction, discover_routable_targets
+from lib.state import get_conv_state, get_state_path, locked_state
 
 
-def _snapshot_items(disabled_plugins: list[dict]) -> list[dict]:
+def _snapshot_plugins(disabled_plugins: list[dict]) -> list[dict]:
     return [
         {"dir": p["dir"], "displayName": p["displayName"]}
         for p in disabled_plugins
+    ]
+
+
+def _snapshot_mcps(disabled_mcps: list[dict]) -> list[dict]:
+    return [
+        {"name": m["name"], "scope": m.get("scope", "global")}
+        for m in disabled_mcps
     ]
 
 
@@ -31,42 +38,50 @@ def main() -> None:
             print("{}")
             return
 
-        cfg = load_config()
+        cfg = load_effective_config()
         mode, _provider = resolve_runtime_mode(cfg)
-        native_cfg = cfg.get("native", {}) if isinstance(cfg.get("native"), dict) else {}
         ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
 
-        inv = discover_plugins(
-            workspace_paths=ws_paths,
-            include_builtin=bool(native_cfg.get("includeBuiltin", False)),
-            exclude_dirs=cfg.get("excludeDirs") if isinstance(cfg.get("excludeDirs"), list) else None,
-        )
-        disabled = inv["disabled"]
+        targets = discover_routable_targets(workspace_paths=ws_paths, cfg=cfg)
+        disabled_plugins = targets["disabledPlugins"]
+        disabled_mcps = targets["disabledMcps"]
+        catalog_digest = targets["catalogDigest"]
 
         conv_id = str(payload.get("conversationId") or "default")
         state_path = get_state_path(payload)
-        state = load_state(state_path)
-        conv = get_conv_state(state, conv_id)
-        conv["disabledSnapshot"] = _snapshot_items(disabled)
-        conv["lastRefreshStep"] = 0
-        conv["activeTurn"] = {
-            "turnStartStep": 0,
-            "mode": mode,
-            "matched": [],
-            "asked": False,
-            "guardPrompted": False,
-        }
 
-        if mode == "native" and disabled:
-            conv["initialCatalogInjected"] = True
-            save_state(state_path, state)
-            msg = build_native_instruction(disabled, cfg, is_refresh=False)
-            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
-            return
+        with locked_state(state_path) as state:
+            conv = get_conv_state(state, conv_id)
+            conv["disabledSnapshot"] = _snapshot_plugins(disabled_plugins)
+            conv["disabledMcpSnapshot"] = _snapshot_mcps(disabled_mcps)
+            conv["lastRefreshStep"] = 0
+            conv["lastEffectiveMode"] = mode
+            conv["activeTurn"] = {
+                "turnStartStep": 0,
+                "mode": mode,
+                "effectiveTurnMode": mode,
+                "fallbackReason": "",
+                "matched": [],
+                "asked": False,
+                "guardPrompted": False,
+            }
 
-        conv["initialCatalogInjected"] = False
-        save_state(state_path, state)
-        print("{}")
+            if mode == "native" and (disabled_plugins or disabled_mcps):
+                conv["initialCatalogInjected"] = True
+                conv["lastCatalogDigest"] = catalog_digest
+                msg = build_native_instruction(
+                    disabled_plugins,
+                    cfg,
+                    is_refresh=False,
+                    disabled_mcps=disabled_mcps,
+                )
+                out = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+            else:
+                conv["initialCatalogInjected"] = False
+                conv["lastCatalogDigest"] = ""
+                out = {}
+
+        print(json.dumps(out, ensure_ascii=False))
     except Exception:
         print("{}")
 

@@ -1,13 +1,20 @@
-"""Per-conversation atomic state management for agy-plugin-router."""
+"""Per-conversation atomic & locked state management for agy-plugin-router."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from lib.config import get_plugin_data_dir
 
@@ -17,13 +24,19 @@ def _sanitize_id(raw_id: str) -> str:
     return cleaned or "default"
 
 
+def _hashed_filename_stem(raw_id: str) -> str:
+    base = _sanitize_id(raw_id)[:40]
+    digest = hashlib.sha256((raw_id or "default").encode("utf-8")).hexdigest()[:12]
+    return f"{base}_{digest}"
+
+
 def get_state_path(payload: dict[str, Any]) -> Path:
-    """Resolve state file path inside artifact scratch dir or plugin data dir."""
+    """Resolve state file path inside artifact scratch dir or collision-safe plugin data dir."""
     artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
     if artifact_dir:
         return Path(artifact_dir) / "scratch" / ".agy_plugin_router_state.json"
-    conv_id = _sanitize_id(str(payload.get("conversationId") or "default"))
-    return get_plugin_data_dir() / "state" / f"{conv_id}.json"
+    raw_conv_id = str(payload.get("conversationId") or "default")
+    return get_plugin_data_dir() / "state" / f"{_hashed_filename_stem(raw_conv_id)}.json"
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -57,19 +70,56 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         pass
 
 
+@contextmanager
+def locked_state(path: Path) -> Iterator[dict[str, Any]]:
+    """Load and atomically persist state under an advisory file lock."""
+    lock_handle = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if fcntl is not None:
+            lock_path = path.with_suffix(".lock")
+            lock_handle = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        if lock_handle is not None:
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+            lock_handle = None
+
+    state = load_state(path)
+    try:
+        yield state
+        save_state(path, state)
+    finally:
+        if lock_handle is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+            except Exception:
+                pass
+
+
 def get_conv_state(state: dict[str, Any], conv_id: str) -> dict[str, Any]:
-    """Return mutable conversation sub-dict inside state."""
+    """Return mutable conversation sub-dict keyed by raw conversationId."""
     convs = state.setdefault("conversations", {})
-    key = _sanitize_id(conv_id)
+    key = (conv_id or "default").strip() or "default"
     conv = convs.get(key)
     if not isinstance(conv, dict):
         conv = {
             "disabledSnapshot": [],
+            "disabledMcpSnapshot": [],
             "initialCatalogInjected": False,
+            "lastCatalogDigest": "",
             "lastRefreshStep": 0,
+            "lastEffectiveMode": "native",
             "activeTurn": {
                 "turnStartStep": 0,
                 "mode": "native",
+                "effectiveTurnMode": "native",
+                "fallbackReason": "",
                 "matched": [],
                 "asked": False,
                 "guardPrompted": False,

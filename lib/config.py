@@ -1,4 +1,4 @@
-"""Configuration loading, saving, and mode resolution for agy-plugin-router."""
+"""Configuration loading, persisted/effective separation, and mode resolution."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",  # "auto" | "native" | "classifier"
@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "customRules": [],
     },
     "excludeDirs": ["agy-plugin-router"],
+    "excludeMcps": [],
 }
 
 
@@ -72,6 +73,64 @@ def _parse_bool(raw: str) -> bool | None:
     if norm in {"0", "false", "no", "off"}:
         return False
     return None
+
+
+def _mask_env_secret(secret: str) -> str:
+    if not secret:
+        return ""
+    if len(secret) <= 8:
+        return "****"
+    return f"{secret[:4]}...{secret[-4:]}"
+
+
+def get_active_env_overrides() -> dict[str, str]:
+    """Return active AGY_ROUTER_* environment overrides with secrets masked."""
+    env_map = os.environ
+    active: dict[str, str] = {}
+    mode = env_map.get("AGY_ROUTER_MODE", "").strip().lower()
+    if mode in {"auto", "native", "classifier"}:
+        active["mode"] = mode
+
+    provider = env_map.get("AGY_ROUTER_PROVIDER", "").strip().lower()
+    if provider in {"auto", "gemini", "openai", "ollama"}:
+        active["classifier.provider"] = provider
+
+    api_key = env_map.get("AGY_ROUTER_API_KEY", "").strip()
+    if api_key:
+        active["classifier.apiKey"] = _mask_env_secret(api_key)
+
+    for env_key, label in (
+        ("AGY_ROUTER_BASE_URL", "classifier.baseUrl"),
+        ("AGY_ROUTER_MODEL", "classifier.model"),
+        ("AGY_ROUTER_OLLAMA_URL", "classifier.ollamaUrl"),
+        ("AGY_ROUTER_OLLAMA_MODEL", "classifier.ollamaModel"),
+    ):
+        val = env_map.get(env_key, "").strip()
+        if val:
+            active[label] = val
+
+    raw_threshold = env_map.get("AGY_ROUTER_THRESHOLD", "").strip()
+    if raw_threshold:
+        try:
+            threshold = float(raw_threshold)
+            if 0.0 <= threshold <= 1.0:
+                active["classifier.confidenceThreshold"] = str(threshold)
+        except ValueError:
+            pass
+
+    raw_md = env_map.get("AGY_ROUTER_USER_MARKDOWN", "")
+    if raw_md.strip():
+        parsed = _parse_bool(raw_md)
+        if parsed is not None:
+            active["classifier.renderUserMarkdown"] = str(parsed).lower()
+
+    raw_guard = env_map.get("AGY_ROUTER_GUARD", "")
+    if raw_guard.strip():
+        parsed = _parse_bool(raw_guard)
+        if parsed is not None:
+            active["guard.enabled"] = str(parsed).lower()
+
+    return active
 
 
 def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -120,8 +179,8 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-def load_config(config_path: Path | None = None) -> dict[str, Any]:
-    """Load merged configuration from defaults, config file, and environment."""
+def load_persisted_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Load persisted disk configuration merged with defaults (no env overrides)."""
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     path = config_path or get_config_path()
     try:
@@ -131,11 +190,26 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 cfg = _deep_merge(cfg, raw)
     except Exception:
         pass
-    return _apply_env_overrides(cfg)
+    # Always ensure self-exclusion stays present on persisted config
+    excl = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
+    cfg["excludeDirs"] = sorted(str(x) for x in excl if str(x).strip())
+    excl_mcp = set(cfg.get("excludeMcps") or [])
+    cfg["excludeMcps"] = sorted(str(x) for x in excl_mcp if str(x).strip())
+    return cfg
+
+
+def load_effective_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Load persisted configuration and apply runtime environment overrides."""
+    persisted = load_persisted_config(config_path=config_path)
+    return _apply_env_overrides(persisted)
+
+
+# Backward-compatible alias for read-only consumers
+load_config = load_effective_config
 
 
 def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
-    """Atomically save configuration with 0600 permissions."""
+    """Atomically save persisted configuration with 0600 permissions."""
     path = config_path or get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(path.parent))
@@ -154,6 +228,22 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
             pass
         raise
     return path
+
+
+def update_persisted_config(
+    mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Mutate ONLY disk-persisted config (never writing env overrides to disk)."""
+    persisted = load_persisted_config(config_path=config_path)
+    maybe_new = mutator(persisted)
+    updated = maybe_new if isinstance(maybe_new, dict) else persisted
+    excl = set(updated.get("excludeDirs") or []) | {"agy-plugin-router"}
+    updated["excludeDirs"] = sorted(str(x) for x in excl if str(x).strip())
+    excl_mcp = set(updated.get("excludeMcps") or [])
+    updated["excludeMcps"] = sorted(str(x) for x in excl_mcp if str(x).strip())
+    save_config(updated, config_path=config_path)
+    return updated
 
 
 def resolve_provider(classifier_cfg: dict[str, Any]) -> str:

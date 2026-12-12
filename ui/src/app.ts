@@ -26,13 +26,18 @@ interface PluginItem {
 }
 
 interface StandaloneMcpItem {
+  id?: string;
   name: string;
   scope: string;
   transport: string;
   target: string;
   disabled: boolean;
   configPath: string;
+  shadowsGlobal?: boolean;
   canToggle: boolean;
+  routed: boolean;
+  toolCount?: number;
+  toolSummaries?: string[];
 }
 
 interface BundledMcpItem {
@@ -67,6 +72,7 @@ interface StandaloneSkillItem {
 interface Snapshot {
   updatedAt: string;
   discoverySource: string;
+  workspacePaths?: string[];
   agyAvailable: boolean;
   notice?: string;
   noticeLevel?: "info" | "success" | "warning" | "error";
@@ -91,6 +97,7 @@ interface Snapshot {
     mode: "auto" | "native" | "classifier";
     effectiveMode: string;
     effectiveProvider: string;
+    envOverrides?: Record<string, string>;
     native: {
       refreshIntervalSteps: number;
       includeBuiltin: boolean;
@@ -111,6 +118,7 @@ interface Snapshot {
       enabled: boolean;
     };
     excludeDirs: string[];
+    excludeMcps?: string[];
   };
 }
 
@@ -130,10 +138,12 @@ interface FormDraft {
   includeBuiltin: boolean;
 }
 
-const app = new App({ name: "Plugin Router", version: "0.2.0" }, {});
+const app = new App({ name: "Plugin Router", version: "0.2.1" }, {});
 
 const state = {
   snapshot: null as Snapshot | null,
+  pendingSnapshot: null as Snapshot | null,
+  bootError: "" as string,
   activeTab: "plugins" as TabId,
   search: "",
   statusFilter: "all" as StatusFilter,
@@ -141,6 +151,7 @@ const state = {
   toastText: "" as string,
   toastLevel: "info" as "info" | "success" | "warning" | "error",
   form: null as FormDraft | null,
+  dirtyFields: new Set<keyof FormDraft>(),
   testPrompt: "帮我排查当前页面上的 Console 报错和 LCP 性能",
   testMode: "auto" as "auto" | "native" | "classifier",
   testOutput: null as Record<string, unknown> | null,
@@ -162,9 +173,8 @@ function isTypingInForm(): boolean {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
-function syncFormFromSnapshot(snap: Snapshot, force = false): void {
-  if (state.form && !force) return;
-  state.form = {
+function buildFormDefaults(snap: Snapshot): FormDraft {
+  return {
     mode: snap.config.mode,
     provider: snap.config.classifier.provider,
     apiKey: "",
@@ -181,16 +191,32 @@ function syncFormFromSnapshot(snap: Snapshot, force = false): void {
   };
 }
 
-function applySnapshot(raw: unknown, forceFormReset = false): void {
+function syncFormFromSnapshot(snap: Snapshot, clearAllDirty = false): void {
+  const fresh = buildFormDefaults(snap);
+  if (clearAllDirty || !state.form) {
+    state.form = fresh;
+    state.dirtyFields.clear();
+    return;
+  }
+  const merged: FormDraft = { ...fresh };
+  for (const key of state.dirtyFields) {
+    (merged as Record<string, unknown>)[key] = (state.form as Record<string, unknown>)[key];
+  }
+  state.form = merged;
+}
+
+function applySnapshot(raw: unknown, clearAllDirty = false): void {
   if (!raw || typeof raw !== "object") return;
   const snap = raw as Snapshot;
   if (!Array.isArray(snap.plugins)) return;
+  state.bootError = "";
   state.snapshot = snap;
+  state.pendingSnapshot = null;
   if (snap.notice) {
     state.toastText = snap.notice;
     state.toastLevel = snap.noticeLevel || "info";
   }
-  syncFormFromSnapshot(snap, forceFormReset);
+  syncFormFromSnapshot(snap, clearAllDirty);
   render();
 }
 
@@ -200,7 +226,7 @@ function showToast(text: string, level: "info" | "success" | "warning" | "error"
   render();
 }
 
-async function callTool(name: string, args: Record<string, unknown>, busyKey: string, forceForm = false): Promise<void> {
+async function callTool(name: string, args: Record<string, unknown>, busyKey: string, clearDirtyOnSuccess = false): Promise<void> {
   if (state.busyKey) return;
   state.busyKey = busyKey;
   render();
@@ -209,7 +235,7 @@ async function callTool(name: string, args: Record<string, unknown>, busyKey: st
     if (res?.structuredContent) {
       const sc = res.structuredContent as Record<string, unknown>;
       if (sc.plugins) {
-        applySnapshot(sc, forceForm);
+        applySnapshot(sc, clearDirtyOnSuccess);
       } else if (sc.error) {
         showToast(String(sc.error), "error");
       } else {
@@ -221,7 +247,12 @@ async function callTool(name: string, args: Record<string, unknown>, busyKey: st
       showToast(txt, "error");
     }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err), "error");
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!state.snapshot) {
+      state.bootError = msg;
+    } else {
+      showToast(msg, "error");
+    }
   } finally {
     state.busyKey = null;
     render();
@@ -307,7 +338,7 @@ function renderPluginsTab(snap: Snapshot): string {
               ${
                 p.isSelf
                   ? ""
-                  : `<label class="switch-label" title="关闭后处于 OFF 状态时是否纳入自动路由提醒">
+                  : `<label class="switch-label" title="处于关闭状态时是否纳入自动路由提醒">
                       <span>按需路由</span>
                       <button
                         type="button"
@@ -336,7 +367,10 @@ function renderPluginsTab(snap: Snapshot): string {
 
 function renderMcpsTab(snap: Snapshot): string {
   const standalone = snap.standaloneMcps.filter((m) =>
-    matchesSearchAndStatus([m.name, m.target, m.scope, m.transport], !m.disabled)
+    matchesSearchAndStatus(
+      [m.name, m.target, m.scope, m.transport, ...(m.toolSummaries || [])],
+      !m.disabled
+    )
   );
   const bundled = snap.bundledMcps.filter((m) =>
     matchesSearchAndStatus([m.name, m.fullName, m.pluginDisplayName, m.pluginDir], m.enabled)
@@ -344,7 +378,7 @@ function renderMcpsTab(snap: Snapshot): string {
 
   const standaloneHtml = `
     <div class="section-head">
-      <span class="section-title">独立 MCP 服务（可直接在面板开关，${standalone.length} 项）</span>
+      <span class="section-title">独立 MCP 服务（可直接在面板开关并参与按需路由，${standalone.length} 项）</span>
     </div>
     ${
       standalone.length
@@ -360,6 +394,8 @@ function renderMcpsTab(snap: Snapshot): string {
                         <span class="badge ${enabled ? "on" : "off"}">${enabled ? "已启用" : "已停用"}</span>
                         <span class="badge">${esc(m.scope)}</span>
                         <span class="badge">${esc(m.transport)}</span>
+                        ${m.shadowsGlobal ? `<span class="badge warn">工作区覆盖全局</span>` : ""}
+                        ${m.toolCount ? `<span class="badge">工具 ${m.toolCount}</span>` : ""}
                       </div>
                       <div class="item-desc mono">${esc(m.target || m.configPath)}</div>
                     </div>
@@ -370,9 +406,28 @@ function renderMcpsTab(snap: Snapshot): string {
                         data-action="toggle-mcp"
                         data-name="${esc(m.name)}"
                         data-next="${enabled ? "false" : "true"}"
-                        ${Boolean(state.busyKey) ? "disabled" : ""}
+                        ${!m.canToggle || Boolean(state.busyKey) ? "disabled" : ""}
                         title="${enabled ? "停用此独立 MCP" : "启用此独立 MCP"}"
                       ><span class="switch-knob"></span></button>
+                    </div>
+                  </div>
+                  <div class="meta-row">
+                    <div class="badges">
+                      <span class="badge">${m.routed ? "参与按需路由" : "已排除路由"}</span>
+                      <span class="mono">${esc(m.configPath)}</span>
+                    </div>
+                    <div class="controls">
+                      <label class="switch-label" title="停用时是否纳入按需路由提醒">
+                        <span>按需路由</span>
+                        <button
+                          type="button"
+                          class="switch ${m.routed ? "checked" : ""}"
+                          data-action="toggle-mcp-routing"
+                          data-name="${esc(m.name)}"
+                          data-next="${m.routed ? "false" : "true"}"
+                          ${Boolean(state.busyKey) ? "disabled" : ""}
+                        ><span class="switch-knob"></span></button>
+                      </label>
                     </div>
                   </div>
                 </div>
@@ -398,7 +453,7 @@ function renderMcpsTab(snap: Snapshot): string {
                     <div class="item-title-row">
                       <span class="item-title">${esc(m.name)}</span>
                       <span class="mono">${esc(m.fullName)}</span>
-                      <span class="badge ${m.enabled ? "on" : "off"}">${m.enabled ? "运行中" : "已随插件关闭"}</span>
+                      <span class="badge ${m.enabled ? "on" : "off"}">${m.enabled ? "随插件启用" : "随插件关闭"}</span>
                       <span class="badge accent">所属插件：${esc(m.pluginDisplayName)}</span>
                     </div>
                   </div>
@@ -449,7 +504,7 @@ function renderSkillsTab(snap: Snapshot): string {
                   <div class="item-main">
                     <div class="item-title-row">
                       <span class="item-title">${esc(s.name)}</span>
-                      <span class="badge ${s.enabled ? "on" : "off"}">${s.enabled ? "已加载" : "未加载"}</span>
+                      <span class="badge ${s.enabled ? "on" : "off"}">${s.enabled ? "随插件启用" : "随插件关闭"}</span>
                       <span class="badge accent">插件：${esc(s.pluginDisplayName)}</span>
                     </div>
                     ${s.description ? `<div class="item-desc">${esc(s.description)}</div>` : ""}
@@ -510,11 +565,18 @@ function renderSkillsTab(snap: Snapshot): string {
 
 function renderSettingsTab(snap: Snapshot): string {
   const f = state.form!;
+  const envKeys = Object.entries(snap.config.envOverrides || {});
+  const envNotice = envKeys.length
+    ? `<div class="toast warning"><span>检测到环境变量覆盖（本次保存不会把环境变量写入磁盘）：${esc(envKeys.map(([k, v]) => `${k}=${v}`).join("，"))}</span></div>`
+    : "";
+
   return `
+    ${envNotice}
     <div class="item-card">
       <div class="item-title-row">
         <span class="item-title">路由模式与后端配置</span>
         <span class="badge accent">当前生效：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)})</span>
+        ${state.dirtyFields.size ? `<span class="badge warn">未保存修改 ${state.dirtyFields.size} 项</span>` : ""}
       </div>
       <div class="item-desc mono">配置文件：${esc(snap.config.configPath)}</div>
 
@@ -565,7 +627,7 @@ function renderSettingsTab(snap: Snapshot): string {
 
         <div class="field">
           <label for="cfg-threshold">模式 B 置信度阈值（${f.confidenceThreshold.toFixed(2)}）</label>
-          <input id="cfg-threshold" type="range" min="0.3" max="0.95" step="0.02" value="${f.confidenceThreshold}" />
+          <input id="cfg-threshold" type="range" min="0.0" max="1.0" step="0.05" value="${f.confidenceThreshold}" />
         </div>
 
         <div class="field">
@@ -635,6 +697,15 @@ function render(): void {
   if (!root) return;
 
   if (!state.snapshot) {
+    if (state.bootError) {
+      root.innerHTML = `
+        <div class="shell">
+          <div class="toast error"><span>连接 Plugin Router 失败：${esc(state.bootError)}</span></div>
+          <div class="controls"><button type="button" class="btn primary" data-action="retry-boot">重试连接</button></div>
+        </div>
+      `;
+      return;
+    }
     root.innerHTML = `<div class="shell"><div class="empty">正在连接 Plugin Router 服务并读取本机状态…</div></div>`;
     return;
   }
@@ -694,11 +765,11 @@ function render(): void {
         <div class="stat-card">
           <span class="stat-label">MCP 服务</span>
           <span class="stat-value">${s.mcpsOn} 开 / ${s.mcpsOff} 关</span>
-          <span class="stat-sub">独立 ${snap.standaloneMcps.length} · 内置 ${snap.bundledMcps.length}</span>
+          <span class="stat-sub">独立 ${snap.standaloneMcps.length} · 插件 ${snap.bundledMcps.length}</span>
         </div>
         <div class="stat-card">
           <span class="stat-label">Skills 技能</span>
-          <span class="stat-value">${s.skillsOn} 用 / ${s.skillsOff} 停</span>
+          <span class="stat-value">${s.skillsOn} 启用 / ${s.skillsOff} 未启</span>
           <span class="stat-sub">插件 ${snap.bundledSkills.length} · 独立 ${snap.standaloneSkills.length}</span>
         </div>
       </div>
@@ -724,6 +795,12 @@ function render(): void {
   `;
 }
 
+function setFormField<K extends keyof FormDraft>(key: K, val: FormDraft[K]): void {
+  if (!state.form) return;
+  state.form[key] = val;
+  state.dirtyFields.add(key);
+}
+
 document.addEventListener("input", (ev) => {
   const target = ev.target as HTMLElement | null;
   if (!target) return;
@@ -743,16 +820,17 @@ document.addEventListener("input", (ev) => {
     return;
   }
   if (!state.form) return;
-  if (target.id === "cfg-apikey") state.form.apiKey = (target as HTMLInputElement).value;
-  if (target.id === "cfg-model") state.form.model = (target as HTMLInputElement).value;
-  if (target.id === "cfg-baseurl") state.form.baseUrl = (target as HTMLInputElement).value;
-  if (target.id === "cfg-ollama-url") state.form.ollamaUrl = (target as HTMLInputElement).value;
-  if (target.id === "cfg-ollama-model") state.form.ollamaModel = (target as HTMLInputElement).value;
-  if (target.id === "cfg-refresh") state.form.refreshIntervalSteps = Number((target as HTMLInputElement).value || 20);
+  if (target.id === "cfg-apikey") setFormField("apiKey", (target as HTMLInputElement).value);
+  if (target.id === "cfg-model") setFormField("model", (target as HTMLInputElement).value);
+  if (target.id === "cfg-baseurl") setFormField("baseUrl", (target as HTMLInputElement).value);
+  if (target.id === "cfg-ollama-url") setFormField("ollamaUrl", (target as HTMLInputElement).value);
+  if (target.id === "cfg-ollama-model") setFormField("ollamaModel", (target as HTMLInputElement).value);
+  if (target.id === "cfg-refresh") setFormField("refreshIntervalSteps", Number((target as HTMLInputElement).value || 20));
   if (target.id === "cfg-threshold") {
-    state.form.confidenceThreshold = Number((target as HTMLInputElement).value || 0.72);
+    const num = Number((target as HTMLInputElement).value || 0.72);
+    setFormField("confidenceThreshold", num);
     const lbl = document.querySelector('label[for="cfg-threshold"]');
-    if (lbl) lbl.textContent = `模式 B 置信度阈值（${state.form.confidenceThreshold.toFixed(2)}）`;
+    if (lbl) lbl.textContent = `模式 B 置信度阈值（${num.toFixed(2)}）`;
   }
 });
 
@@ -764,12 +842,21 @@ document.addEventListener("change", (ev) => {
     return;
   }
   if (!state.form) return;
-  if (target.id === "cfg-mode") state.form.mode = (target as HTMLSelectElement).value as FormDraft["mode"];
-  if (target.id === "cfg-provider") state.form.provider = (target as HTMLSelectElement).value as FormDraft["provider"];
-  if (target.id === "cfg-md") state.form.renderUserMarkdown = (target as HTMLInputElement).checked;
-  if (target.id === "cfg-guard") state.form.guardEnabled = (target as HTMLInputElement).checked;
-  if (target.id === "cfg-builtin") state.form.includeBuiltin = (target as HTMLInputElement).checked;
-  if (target.id === "cfg-clear-key") state.form.clearApiKey = (target as HTMLInputElement).checked;
+  if (target.id === "cfg-mode") setFormField("mode", (target as HTMLSelectElement).value as FormDraft["mode"]);
+  if (target.id === "cfg-provider") setFormField("provider", (target as HTMLSelectElement).value as FormDraft["provider"]);
+  if (target.id === "cfg-md") setFormField("renderUserMarkdown", (target as HTMLInputElement).checked);
+  if (target.id === "cfg-guard") setFormField("guardEnabled", (target as HTMLInputElement).checked);
+  if (target.id === "cfg-builtin") setFormField("includeBuiltin", (target as HTMLInputElement).checked);
+  if (target.id === "cfg-clear-key") setFormField("clearApiKey", (target as HTMLInputElement).checked);
+});
+
+document.addEventListener("focusout", () => {
+  if (!state.pendingSnapshot) return;
+  window.setTimeout(() => {
+    if (!isTypingInForm() && state.pendingSnapshot) {
+      applySnapshot(state.pendingSnapshot);
+    }
+  }, 50);
 });
 
 document.addEventListener("click", (ev) => {
@@ -780,6 +867,9 @@ document.addEventListener("click", (ev) => {
   if (action === "dismiss-toast") {
     state.toastText = "";
     render();
+  } else if (action === "retry-boot") {
+    state.bootError = "";
+    void boot();
   } else if (action === "set-tab") {
     state.activeTab = (target.dataset.tab as TabId) || "plugins";
     render();
@@ -800,30 +890,29 @@ document.addEventListener("click", (ev) => {
     const dir = target.dataset.dir || "";
     const routed = target.dataset.next === "true";
     void callTool("router_toggle_routing", { plugin_dir: dir, routed }, `route:${dir}`);
+  } else if (action === "toggle-mcp-routing") {
+    const name = target.dataset.name || "";
+    const routed = target.dataset.next === "true";
+    void callTool("router_toggle_mcp_routing", { server_name: name, routed }, `mcp-route:${name}`);
   } else if (action === "copy-text") {
     void copyText(target.dataset.text || "", target.dataset.label || "内容");
   } else if (action === "save-config" && state.form) {
     const f = state.form;
-    void callTool(
-      "router_save_config",
-      {
-        mode: f.mode,
-        provider: f.provider,
-        api_key: f.apiKey,
-        clear_api_key: f.clearApiKey,
-        base_url: f.baseUrl,
-        model: f.model,
-        ollama_url: f.ollamaUrl,
-        ollama_model: f.ollamaModel,
-        confidence_threshold: f.confidenceThreshold,
-        refresh_interval_steps: f.refreshIntervalSteps,
-        render_user_markdown: f.renderUserMarkdown,
-        guard_enabled: f.guardEnabled,
-        include_builtin: f.includeBuiltin,
-      },
-      "save-config",
-      true
-    );
+    const patch: Record<string, unknown> = {};
+    if (state.dirtyFields.has("mode")) patch.mode = f.mode;
+    if (state.dirtyFields.has("provider")) patch.provider = f.provider;
+    if (state.dirtyFields.has("apiKey") && f.apiKey.trim()) patch.api_key = f.apiKey.trim();
+    if (state.dirtyFields.has("clearApiKey") && f.clearApiKey) patch.clear_api_key = true;
+    if (state.dirtyFields.has("baseUrl")) patch.base_url = f.baseUrl;
+    if (state.dirtyFields.has("model")) patch.model = f.model;
+    if (state.dirtyFields.has("ollamaUrl")) patch.ollama_url = f.ollamaUrl;
+    if (state.dirtyFields.has("ollamaModel")) patch.ollama_model = f.ollamaModel;
+    if (state.dirtyFields.has("confidenceThreshold")) patch.confidence_threshold = f.confidenceThreshold;
+    if (state.dirtyFields.has("refreshIntervalSteps")) patch.refresh_interval_steps = f.refreshIntervalSteps;
+    if (state.dirtyFields.has("renderUserMarkdown")) patch.render_user_markdown = f.renderUserMarkdown;
+    if (state.dirtyFields.has("guardEnabled")) patch.guard_enabled = f.guardEnabled;
+    if (state.dirtyFields.has("includeBuiltin")) patch.include_builtin = f.includeBuiltin;
+    void callTool("router_save_config", patch, "save-config", true);
   } else if (action === "reset-config") {
     void callTool("router_save_config", { reset: true }, "reset-config", true);
   } else if (action === "run-test") {
@@ -840,9 +929,12 @@ app.ontoolinput = () => {
   if (!state.snapshot) render();
 };
 app.ontoolresult = (result) => {
-  if (result?.structuredContent && !isTypingInForm()) {
-    applySnapshot(result.structuredContent);
+  if (!result?.structuredContent) return;
+  if (isTypingInForm()) {
+    state.pendingSnapshot = result.structuredContent as Snapshot;
+    return;
   }
+  applySnapshot(result.structuredContent);
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
@@ -851,12 +943,17 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot(): Promise<void> {
   render();
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (!state.snapshot) {
-    await callTool("router_get_snapshot", {}, "boot");
+  try {
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (!state.snapshot) {
+      await callTool("router_get_snapshot", {}, "boot");
+    }
+  } catch (err) {
+    state.bootError = err instanceof Error ? err.message : String(err);
+    render();
   }
 }
 

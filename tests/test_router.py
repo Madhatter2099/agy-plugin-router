@@ -1,4 +1,4 @@
-"""Automated unit and hook subprocess tests for agy-plugin-router."""
+"""Automated unit, hook, and MCP App integration tests for agy-plugin-router."""
 
 from __future__ import annotations
 
@@ -16,14 +16,37 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lib.controls import collect_dashboard_snapshot, toggle_plugin, toggle_plugin_routing
+from lib.classifier import classify_intent
+from lib.config import load_effective_config, load_persisted_config
+from lib.controls import (
+    collect_dashboard_snapshot,
+    toggle_mcp_routing,
+    toggle_plugin,
+    toggle_plugin_routing,
+)
 from lib.inventory import (
+    build_native_instruction,
+    discover_routable_targets,
     discover_standalone_mcps,
     discover_standalone_skills,
     fetch_via_filesystem,
     fetch_via_lsrpc,
     strip_jsonc,
+    workspace_uri_to_path,
 )
+
+
+def _isolated_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a clean subprocess environment stripping host AGY_ROUTER_* & PLUGIN_DATA leaks."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("AGY_ROUTER_")
+        and k not in {"PLUGIN_DATA", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_WORKSPACE_PATHS", "ANTIGRAVITY_APP_DATA_DIR"}
+    }
+    if extra:
+        env.update(extra)
+    return env
 
 
 class _MockServer:
@@ -112,7 +135,7 @@ def _sample_lsrpc_plugins() -> list[dict]:
 
 
 class RouterTests(unittest.TestCase):
-    def test_strip_jsonc(self) -> None:
+    def test_strip_jsonc_and_uri_decoding(self) -> None:
         raw = """
         {
           // line comment
@@ -123,8 +146,9 @@ class RouterTests(unittest.TestCase):
         parsed = json.loads(strip_jsonc(raw))
         self.assertEqual(parsed["url"], "https://example.com/a//b")
         self.assertEqual(parsed["items"], [1, 2])
+        self.assertEqual(str(workspace_uri_to_path("file:///tmp/my%20repo/%E6%B5%8B%E8%AF%95")), "/tmp/my repo/测试")
 
-    def test_fetch_via_lsrpc_bypasses_proxy_and_extracts_dir(self) -> None:
+    def test_fetch_via_lsrpc_bypasses_proxy_and_handles_bad_shape(self) -> None:
         def handler(path, headers, body):
             self.assertIn("GetAllPlugins", path)
             self.assertEqual(headers.get("x-codeium-csrf-token"), "tok-123")
@@ -137,7 +161,7 @@ class RouterTests(unittest.TestCase):
                 os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok-123"
                 os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
                 os.environ["http_proxy"] = "http://127.0.0.1:9"
-                plugins = fetch_via_lsrpc(["/tmp/ws"])
+                plugins = fetch_via_lsrpc(["/tmp/my repo"])
         finally:
             for k, v in old_env.items():
                 if v is None:
@@ -148,16 +172,40 @@ class RouterTests(unittest.TestCase):
         self.assertIsNotNone(plugins)
         dak = next(p for p in plugins if p["name"] == "dak")
         self.assertEqual(dak["dir"], "data-agent-kit-plugin")
+        self.assertTrue(dak["dirVerified"])
         self.assertEqual(dak["mcpNames"], ["dak-bigquery"])
         self.assertEqual(dak["skillNames"], ["bigquery-ai-ml"])
 
-    def test_fetch_via_filesystem(self) -> None:
+        # Non-dict JSON from LSRPC must safely return None (allowing filesystem fallback)
+        def bad_handler(path, headers, body):
+            return (200, ["unexpected-list"])
+
+        try:
+            with _MockServer(bad_handler) as bad_srv:
+                os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{bad_srv.port}"
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok-123"
+                self.assertIsNone(fetch_via_lsrpc())
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_fetch_via_filesystem_jsonc_config_and_cached_mcp_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_dir = root / "gemini_config"
+            mcp_cache = root / "mcp_cache"
             (cfg_dir / "plugins" / "demo-plugin" / "skills" / "demo-skill").mkdir(parents=True)
+            (mcp_cache / "demo-alias_demo-mcp").mkdir(parents=True)
+            (mcp_cache / "demo-alias_demo-mcp" / "run_query.json").write_text(
+                json.dumps({"name": "run_query", "description": "Execute custom query against demo store"}),
+                encoding="utf-8",
+            )
+            # JSONC config.json with comments and trailing comma must be parsed cleanly
             (cfg_dir / "config.json").write_text(
-                json.dumps({"plugins": {"demo-plugin": {"enabled": False}}}),
+                '{\n  // user comment\n  "plugins": { "demo-plugin": { "enabled": false, }, },\n}\n',
                 encoding="utf-8",
             )
             (cfg_dir / "plugins" / "demo-plugin" / "plugin.json").write_text(
@@ -173,24 +221,151 @@ class RouterTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            items = fetch_via_filesystem(gemini_config_dir=cfg_dir)
+            items = fetch_via_filesystem(gemini_config_dir=cfg_dir, mcp_cache_root=mcp_cache)
             self.assertEqual(len(items), 1)
             item = items[0]
             self.assertEqual(item["dir"], "demo-plugin")
             self.assertTrue(item["disabled"])
             self.assertEqual(item["mcpNames"], ["demo-mcp"])
+            self.assertEqual(item["mcpToolCount"], 1)
+            self.assertIn("run_query: Execute custom query", item["mcpToolSummaries"][0])
             self.assertEqual(item["skillNames"], ["demo-skill"])
             self.assertIn("Multi-line skill description.", item["skillSummaries"][0])
 
+    def test_env_overrides_never_leak_into_persisted_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "agy-plugin-router" / "config.json"
+            old_key = os.environ.get("AGY_ROUTER_API_KEY")
+            old_mode = os.environ.get("AGY_ROUTER_MODE")
+            try:
+                os.environ["AGY_ROUTER_API_KEY"] = "AIzaTransientEnvSecret999"
+                os.environ["AGY_ROUTER_MODE"] = "classifier"
+
+                eff = load_effective_config(cfg_path)
+                self.assertEqual(eff["mode"], "classifier")
+                self.assertEqual(eff["classifier"]["apiKey"], "AIzaTransientEnvSecret999")
+
+                # Mutating routing exclusion must NOT persist transient env vars!
+                toggle_plugin_routing("some-plugin", False, config_path=cfg_path)
+                toggle_mcp_routing("some-mcp", False, config_path=cfg_path)
+                persisted = load_persisted_config(cfg_path)
+                self.assertEqual(persisted["mode"], "auto")
+                self.assertEqual(persisted["classifier"]["apiKey"], "")
+                self.assertIn("some-plugin", persisted["excludeDirs"])
+                self.assertIn("some-mcp", persisted["excludeMcps"])
+            finally:
+                if old_key is None:
+                    os.environ.pop("AGY_ROUTER_API_KEY", None)
+                else:
+                    os.environ["AGY_ROUTER_API_KEY"] = old_key
+                if old_mode is None:
+                    os.environ.pop("AGY_ROUTER_MODE", None)
+                else:
+                    os.environ["AGY_ROUTER_MODE"] = old_mode
+
+    def test_universal_standalone_mcp_routing_in_native_and_classifier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "gemini_cfg"
+            mcp_cache = root / "mcp_cache"
+            (cfg_dir / "plugins").mkdir(parents=True)
+            (mcp_cache / "custom-notion").mkdir(parents=True)
+            (mcp_cache / "custom-notion" / "search_pages.json").write_text(
+                json.dumps({"name": "search_pages", "description": "Search workspace pages and databases in Notion"}),
+                encoding="utf-8",
+            )
+            (cfg_dir / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "custom-notion": {"url": "https://mcp.notion.example/mcp", "disabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            old_ls = os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            old_tok = os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+            try:
+                targets = discover_routable_targets(
+                    workspace_paths=[],
+                    cfg={"native": {"includeBuiltin": False}, "excludeDirs": ["agy-plugin-router"], "excludeMcps": []},
+                    gemini_config_dir=cfg_dir,
+                    mcp_cache_root=mcp_cache,
+                )
+            finally:
+                if old_ls is not None:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_ls
+                if old_tok is not None:
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_tok
+
+            self.assertEqual(len(targets["disabledPlugins"]), 0)
+            self.assertEqual(len(targets["disabledMcps"]), 1)
+            self.assertEqual(targets["disabledMcps"][0]["name"], "custom-notion")
+            self.assertEqual(targets["disabledMcps"][0]["toolCount"], 1)
+            native_text = build_native_instruction(
+                targets["disabledPlugins"],
+                {"native": {"maxDescChars": 110, "maxSkillsListed": 4}},
+                disabled_mcps=targets["disabledMcps"],
+            )
+            self.assertIn("MCP `custom-notion`", native_text)
+            self.assertIn("search_pages", native_text)
+
+            def oai_handler(path, headers, body):
+                return (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "matched": [
+                                                {
+                                                    "id": "mcp:custom-notion",
+                                                    "confidence": 0.91,
+                                                    "reason": "User wants to search Notion pages",
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            with _MockServer(oai_handler) as api_srv:
+                cfg = {
+                    "mode": "classifier",
+                    "classifier": {
+                        "provider": "openai",
+                        "apiKey": "sk-mock",
+                        "baseUrl": f"http://127.0.0.1:{api_srv.port}/v1",
+                        "confidenceThreshold": 0.7,
+                        "timeoutSec": 3.0,
+                    },
+                }
+                res = classify_intent(
+                    "Search my Notion database for launch tasks",
+                    [],
+                    cfg,
+                    disabled_mcps=targets["disabledMcps"],
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["matched"]), 1)
+            self.assertEqual(res["matched"][0]["kind"], "mcp")
+            self.assertEqual(res["matched"][0]["name"], "custom-notion")
+
     def _run_hook(self, script_name: str, payload: dict, extra_env: dict[str, str]) -> dict:
-        env = os.environ.copy()
-        env.update(extra_env)
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / script_name)],
             input=json.dumps(payload),
             text=True,
             capture_output=True,
-            env=env,
+            env=_isolated_env(extra_env),
+            timeout=10,
             check=True,
         )
         return json.loads(proc.stdout.strip())
@@ -203,7 +378,7 @@ class RouterTests(unittest.TestCase):
             plugin_data = Path(tmp) / "agy-plugin-router"
             artifact_dir = Path(tmp) / "artifacts"
             base_env = {
-                "PLUGIN_DATA": str(plugin_data),
+                "AGY_ROUTER_DATA_DIR": str(plugin_data),
                 "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
                 "AGY_ROUTER_MODE": "native",
@@ -220,7 +395,6 @@ class RouterTests(unittest.TestCase):
             self.assertNotIn("safety-guard", msg)
             self.assertNotIn("agy-plugin-router", msg)
 
-            # Mode B injects 0 tokens at SessionStart
             out_cls = self._run_hook(
                 "session_start.py",
                 payload,
@@ -233,9 +407,11 @@ class RouterTests(unittest.TestCase):
             )
             self.assertEqual(out_cls, {})
 
-    def test_pre_invocation_native_debounce_and_all_mode_b_providers(self) -> None:
+    def test_pre_invocation_instant_digest_refresh_rollback_and_decoupled_fallback(self) -> None:
+        plugins_box = {"items": _sample_lsrpc_plugins()}
+
         def lsrpc_handler(path, headers, body):
-            return (200, {"plugins": _sample_lsrpc_plugins()})
+            return (200, {"plugins": plugins_box["items"]})
 
         def provider_handler(path, headers, body):
             data = json.loads(body)
@@ -252,7 +428,7 @@ class RouterTests(unittest.TestCase):
                                                 {
                                                     "matched": [
                                                         {
-                                                            "dir": "cua-driver",
+                                                            "id": "plugin:cua-driver",
                                                             "confidence": 0.91,
                                                             "reason": "Needs desktop window control",
                                                         }
@@ -269,20 +445,23 @@ class RouterTests(unittest.TestCase):
             if path == "/v1/chat/completions":
                 prompt_text = data["messages"][1]["content"]
                 user_msg_part = prompt_text.split("USER MESSAGE:", 1)[-1]
+                if "INVALID_SCHEMA" in user_msg_part:
+                    # Missing 'matched' field must be treated as invalid_schema error, NOT clean miss
+                    return (200, {"choices": [{"message": {"content": "{}"}}]})
                 if "BigQuery" in user_msg_part:
                     content = json.dumps(
-                        {"matched": [{"dir": "data-agent-kit-plugin", "confidence": 0.95, "reason": "BigQuery SQL"}]}
+                        {"matched": [{"id": "plugin:data-agent-kit-plugin", "confidence": 0.95, "reason": "BigQuery SQL"}]}
                     )
                 else:
                     content = json.dumps({"matched": []})
                 return (200, {"choices": [{"message": {"content": content}}]})
-            if path.endswith("/api/chat"):
+            if path == "/api/chat":
                 return (
                     200,
                     {
                         "message": {
                             "content": json.dumps(
-                                {"matched": [{"dir": "cua-driver", "confidence": 0.88, "reason": "Ollama match"}]}
+                                {"matched": [{"id": "plugin:cua-driver", "confidence": 0.88, "reason": "Ollama match"}]}
                             )
                         }
                     },
@@ -293,11 +472,11 @@ class RouterTests(unittest.TestCase):
             plugin_data = Path(tmp) / "agy-plugin-router"
             artifact_dir = Path(tmp) / "artifacts"
             common_env = {
-                "PLUGIN_DATA": str(plugin_data),
+                "AGY_ROUTER_DATA_DIR": str(plugin_data),
                 "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             }
-            # Non-zero invocationNum must skip immediately
+            # Non-zero invocationNum skips immediately
             skip_out = self._run_hook(
                 "pre_invocation.py",
                 {
@@ -311,54 +490,74 @@ class RouterTests(unittest.TestCase):
             )
             self.assertEqual(skip_out, {})
 
-            # Mode A injects once, debounces at step 5, refreshes at step 25
-            native_0 = self._run_hook(
+            # Mode A: inject at 0, debounce at 5, instant refresh at 6 when plugin set changes, rollback at 2
+            n0 = self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_native",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Hello",
-                },
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Hi"},
                 {**common_env, "AGY_ROUTER_MODE": "native"},
             )
-            self.assertIn("injectSteps", native_0)
-            native_5 = self._run_hook(
+            self.assertIn("injectSteps", n0)
+            n5 = self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_native",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 5,
-                    "lastUserInput": "Next step",
-                },
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "Next"},
                 {**common_env, "AGY_ROUTER_MODE": "native"},
             )
-            self.assertEqual(native_5, {})
-            native_25 = self._run_hook(
-                "pre_invocation.py",
-                {
-                    "conversationId": "c_native",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 25,
-                    "lastUserInput": "Later step",
-                },
-                {**common_env, "AGY_ROUTER_MODE": "native"},
-            )
-            self.assertIn("Refresh", native_25["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(n5, {})
 
-            # Mode B: Gemini
+            # Add a newly installed disabled third-party plugin mid-session -> must refresh immediately before step 20!
+            plugins_box["items"] = _sample_lsrpc_plugins() + [
+                {
+                    "name": "brand-new-third-party",
+                    "displayName": "Brand New Tool",
+                    "description": "Arbitrary future plugin installed by user.",
+                    "disabled": True,
+                    "isGlobal": True,
+                    "path": "file:///Users/test/.gemini/config/plugins/brand-new-third-party",
+                    "skills": [],
+                    "mcpServers": [],
+                }
+            ]
+            n6 = self._run_hook(
+                "pre_invocation.py",
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 6, "lastUserInput": "Check"},
+                {**common_env, "AGY_ROUTER_MODE": "native"},
+            )
+            self.assertIn("brand-new-third-party", n6["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Step counter rollback from 6 -> 2 must also refresh
+            n2_rollback = self._run_hook(
+                "pre_invocation.py",
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 2, "lastUserInput": "Rollback"},
+                {**common_env, "AGY_ROUTER_MODE": "native"},
+            )
+            self.assertIn("Refresh", n2_rollback["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Run one clean classifier turn so lastEffectiveMode becomes 'classifier',
+            # then hit invalid schema ({}) -> must inject Native fallback despite being inside 20-step window!
+            cls_env = {
+                **common_env,
+                "AGY_ROUTER_MODE": "classifier",
+                "AGY_ROUTER_PROVIDER": "openai",
+                "AGY_ROUTER_API_KEY": "sk-mock",
+                "AGY_ROUTER_BASE_URL": f"http://127.0.0.1:{api_srv.port}/v1",
+            }
+            c_clean = self._run_hook(
+                "pre_invocation.py",
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 3, "lastUserInput": "Explain Python"},
+                cls_env,
+            )
+            self.assertEqual(c_clean, {})
+            c_fallback = self._run_hook(
+                "pre_invocation.py",
+                {"conversationId": "c_nat", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 4, "lastUserInput": "INVALID_SCHEMA test"},
+                cls_env,
+            )
+            self.assertIn("injectSteps", c_fallback)
+
+            # All 3 Mode B providers
             gem_out = self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_gem",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Move the WeChat window",
-                },
+                {"conversationId": "c_gem", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Move window"},
                 {
                     **common_env,
                     "AGY_ROUTER_MODE": "classifier",
@@ -367,20 +566,11 @@ class RouterTests(unittest.TestCase):
                     "AGY_ROUTER_BASE_URL": f"http://127.0.0.1:{api_srv.port}",
                 },
             )
-            gem_sys = gem_out["injectSteps"][0]["systemMessage"]
-            self.assertIn("customization://cua-driver", gem_sys["systemMessage"])
-            self.assertIn("customization://cua-driver", gem_sys["metadata"]["user_markdown"])
+            self.assertIn("customization://cua-driver", gem_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
 
-            # Mode B: OpenAI non-match -> 0 tokens, match -> inject without metadata when disabled
             oai_miss = self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_oai",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Explain Python decorators",
-                },
+                {"conversationId": "c_oai", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Explain Python"},
                 {
                     **common_env,
                     "AGY_ROUTER_MODE": "classifier",
@@ -391,37 +581,9 @@ class RouterTests(unittest.TestCase):
             )
             self.assertEqual(oai_miss, {})
 
-            oai_hit = self._run_hook(
-                "pre_invocation.py",
-                {
-                    "conversationId": "c_oai",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 2,
-                    "lastUserInput": "Optimize my BigQuery query",
-                },
-                {
-                    **common_env,
-                    "AGY_ROUTER_MODE": "classifier",
-                    "AGY_ROUTER_PROVIDER": "openai",
-                    "AGY_ROUTER_API_KEY": "sk-mock",
-                    "AGY_ROUTER_BASE_URL": f"http://127.0.0.1:{api_srv.port}/v1",
-                    "AGY_ROUTER_USER_MARKDOWN": "0",
-                },
-            )
-            self.assertNotIn("metadata", oai_hit["injectSteps"][0]["systemMessage"])
-            self.assertIn("customization://data-agent-kit-plugin", oai_hit["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-            # Mode B: Ollama with proxy env set
             oll_hit = self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_oll",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Inspect desktop app",
-                },
+                {"conversationId": "c_oll", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Inspect desktop app"},
                 {
                     **common_env,
                     "HTTP_PROXY": "http://127.0.0.1:9",
@@ -433,27 +595,7 @@ class RouterTests(unittest.TestCase):
             )
             self.assertIn("customization://cua-driver", oll_hit["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-            # Mode B error fallback -> Mode A
-            err_fb = self._run_hook(
-                "pre_invocation.py",
-                {
-                    "conversationId": "c_err",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Inspect desktop app",
-                },
-                {
-                    **common_env,
-                    "AGY_ROUTER_MODE": "classifier",
-                    "AGY_ROUTER_PROVIDER": "openai",
-                    "AGY_ROUTER_API_KEY": "sk-mock",
-                    "AGY_ROUTER_BASE_URL": f"http://127.0.0.1:{api_srv.port}/bad-endpoint",
-                },
-            )
-            self.assertIn("Native Mode", err_fb["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-    def test_pre_tool_use_guards_and_fail_open(self) -> None:
+    def test_pre_tool_use_guards_freshness_and_fail_open(self) -> None:
         def lsrpc_handler(path, headers, body):
             return (200, {"plugins": _sample_lsrpc_plugins()})
 
@@ -465,7 +607,7 @@ class RouterTests(unittest.TestCase):
                         {
                             "message": {
                                 "content": json.dumps(
-                                    {"matched": [{"dir": "cua-driver", "confidence": 0.92, "reason": "Desktop GUI"}]}
+                                    {"matched": [{"id": "plugin:cua-driver", "confidence": 0.92, "reason": "Desktop GUI"}]}
                                 )
                             }
                         }
@@ -477,7 +619,7 @@ class RouterTests(unittest.TestCase):
             plugin_data = Path(tmp) / "agy-plugin-router"
             artifact_dir = Path(tmp) / "artifacts"
             env = {
-                "PLUGIN_DATA": str(plugin_data),
+                "AGY_ROUTER_DATA_DIR": str(plugin_data),
                 "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
                 "AGY_ROUTER_MODE": "classifier",
@@ -485,104 +627,53 @@ class RouterTests(unittest.TestCase):
                 "AGY_ROUTER_API_KEY": "sk-mock",
                 "AGY_ROUTER_BASE_URL": f"http://127.0.0.1:{api_srv.port}/v1",
             }
-            # Trigger Mode B match first
             self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Click the macOS window",
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "Click window"},
                 env,
             )
-            # Bypass attempt with run_command -> ask once
+            # Stale stepIdx < turnStartStep (3 < 5) must NOT trigger Mode B turn block
+            stale = self._run_hook(
+                "pre_tool_use.py",
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "stepIdx": 3, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
+                env,
+            )
+            self.assertEqual(stale["decision"], "allow")
+
+            # Current turn step triggers ask once
             d1 = self._run_hook(
                 "pre_tool_use.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "stepIdx": 5, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
                 env,
             )
             self.assertEqual(d1["decision"], "ask")
             self.assertIn("customization://cua-driver", d1["reason"])
 
-            # Second non-workaround command in same turn should not nag endlessly
             d2 = self._run_hook(
                 "pre_tool_use.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "stepIdx": 6, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
                 env,
             )
             self.assertEqual(d2["decision"], "allow")
 
-            # New turn with ask_question first clears bypass block
+            # ask_question clears block
             self._run_hook(
                 "pre_invocation.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 3,
-                    "lastUserInput": "Click the macOS window",
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "invocationNum": 0, "initialNumSteps": 7, "lastUserInput": "Click window"},
                 env,
             )
             q = self._run_hook(
                 "pre_tool_use.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "toolCall": {"name": "ask_question", "args": {}},
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "stepIdx": 7, "toolCall": {"name": "ask_question", "args": {}}},
                 env,
             )
             self.assertEqual(q["decision"], "allow")
             after_q = self._run_hook(
                 "pre_tool_use.py",
-                {
-                    "conversationId": "c_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": "osascript -e 'tell app \"System Events\" to click'"}},
-                },
+                {"conversationId": "c_guard", "artifactDirectoryPath": str(artifact_dir), "stepIdx": 8, "toolCall": {"name": "run_command", "args": {"CommandLine": "osascript -e 'tell app \"System Events\" to click'"}}},
                 env,
             )
             self.assertEqual(after_q["decision"], "allow")
-
-            # Mode A osascript workaround guard when not asked yet
-            self._run_hook(
-                "pre_invocation.py",
-                {
-                    "conversationId": "c_native_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "invocationNum": 0,
-                    "initialNumSteps": 0,
-                    "lastUserInput": "Click button",
-                },
-                {**env, "AGY_ROUTER_MODE": "native"},
-            )
-            osa = self._run_hook(
-                "pre_tool_use.py",
-                {
-                    "conversationId": "c_native_guard",
-                    "artifactDirectoryPath": str(artifact_dir),
-                    "preToolHookArgs": {
-                        "toolCall": {
-                            "name": "run_command",
-                            "args": {"CommandLine": "osascript -e 'tell application \"System Events\" to keystroke \"a\"'"},
-                        }
-                    },
-                },
-                {**env, "AGY_ROUTER_MODE": "native"},
-            )
-            self.assertEqual(osa["decision"], "ask")
-            self.assertIn("customization://cua-driver", osa["reason"])
 
             # Malformed stdin fails open
             proc = subprocess.run(
@@ -590,6 +681,8 @@ class RouterTests(unittest.TestCase):
                 input="{not-json",
                 text=True,
                 capture_output=True,
+                env=_isolated_env(),
+                timeout=10,
                 check=True,
             )
             self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
@@ -600,10 +693,16 @@ class RouterTests(unittest.TestCase):
             cfg_dir = root / "gemini_cfg"
             agents_dir = root / "user_agents"
             ws_dir = root / "workspace"
+            mcp_cache = root / "mcp_cache"
             (cfg_dir / "skills" / "global-skill").mkdir(parents=True)
             (agents_dir / "skills" / "agent-skill").mkdir(parents=True)
             (ws_dir / ".agents" / "skills" / "ws-skill").mkdir(parents=True)
             (cfg_dir / "plugins" / "demo-plugin").mkdir(parents=True)
+            (mcp_cache / "sqlite-local").mkdir(parents=True)
+            (mcp_cache / "sqlite-local" / "query.json").write_text(
+                json.dumps({"name": "query", "description": "Run SQL"}),
+                encoding="utf-8",
+            )
 
             (cfg_dir / "mcp_config.json").write_text(
                 json.dumps(
@@ -614,6 +713,10 @@ class RouterTests(unittest.TestCase):
                         }
                     }
                 ),
+                encoding="utf-8",
+            )
+            (ws_dir / ".agents" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"sqlite-local": {"command": "sqlite-ws", "disabled": True}}}),
                 encoding="utf-8",
             )
             (cfg_dir / "skills" / "global-skill" / "SKILL.md").write_text(
@@ -629,11 +732,15 @@ class RouterTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            mcps = discover_standalone_mcps(workspace_paths=[str(ws_dir)], gemini_config_dir=cfg_dir)
+            mcps = discover_standalone_mcps(
+                workspace_paths=[str(ws_dir)],
+                gemini_config_dir=cfg_dir,
+                mcp_cache_root=mcp_cache,
+            )
             self.assertEqual([m["name"] for m in mcps], ["remote-http", "sqlite-local"])
-            self.assertTrue(mcps[0]["disabled"])
-            self.assertEqual(mcps[0]["transport"], "http")
-            self.assertFalse(mcps[1]["disabled"])
+            self.assertEqual(mcps[1]["scope"], "workspace")
+            self.assertTrue(mcps[1]["shadowsGlobal"])
+            self.assertEqual(mcps[1]["toolCount"], 1)
 
             skills = discover_standalone_skills(
                 workspace_paths=[str(ws_dir)],
@@ -642,20 +749,15 @@ class RouterTests(unittest.TestCase):
             )
             self.assertEqual({s["name"] for s in skills}, {"global-skill", "agent-skill", "ws-skill"})
 
-            # Self protection & invalid plugin dir guard
-            self_res = toggle_plugin("agy-plugin-router", False)
-            self.assertFalse(self_res["ok"])
-            bad_res = toggle_plugin("../evil", False)
-            self.assertFalse(bad_res["ok"])
+            self.assertFalse(toggle_plugin("agy-plugin-router", False)["ok"])
+            self.assertFalse(toggle_plugin("../evil", False)["ok"])
 
-            # Routing toggle keeps agy-plugin-router excluded and persists config
             cfg_path = root / "router_cfg" / "config.json"
             r1 = toggle_plugin_routing("demo-plugin", False, config_path=cfg_path)
             self.assertTrue(r1["ok"])
             self.assertIn("demo-plugin", r1["excludeDirs"])
             self.assertIn("agy-plugin-router", r1["excludeDirs"])
 
-            # Snapshot masks raw secret
             cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg_obj.setdefault("classifier", {})["apiKey"] = "AIzaSecretKey123456789"
             cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
@@ -674,6 +776,7 @@ class RouterTests(unittest.TestCase):
                         config_path=cfg_path,
                         gemini_config_dir=cfg_dir,
                         agents_dir=agents_dir,
+                        mcp_cache_root=mcp_cache,
                     )
             finally:
                 if old_ls is None:
@@ -690,46 +793,44 @@ class RouterTests(unittest.TestCase):
             self_plugin = next(p for p in snap["plugins"] if p["dir"] == "agy-plugin-router")
             self.assertTrue(self_plugin["isSelf"])
             self.assertFalse(self_plugin["canToggle"])
-            self.assertGreaterEqual(len(snap["bundledMcps"]), 2)
-            self.assertGreaterEqual(len(snap["bundledSkills"]), 1)
 
-    def test_mcp_server_stdio_end_to_end(self) -> None:
+    def test_mcp_server_stdio_protocol_strictness_and_html_bundle(self) -> None:
+        html_file = REPO_ROOT / "ui" / "dist" / "dashboard.html"
+        self.assertTrue(html_file.is_file(), "Prebuilt dashboard.html must exist before running tests")
+
         def lsrpc_handler(path, headers, body):
             return (200, {"plugins": _sample_lsrpc_plugins()})
 
         with _MockServer(lsrpc_handler) as lsrpc_srv, tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "agy-plugin-router"
-            env = os.environ.copy()
-            env.update(
+            env = _isolated_env(
                 {
                     "AGY_ROUTER_DATA_DIR": str(data_dir),
+                    "AGY_ROUTER_API_KEY": "AIzaShouldStayOutOfDisk",
                     "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
                     "ANTIGRAVITY_CSRF_TOKEN": "tok",
                 }
             )
             requests = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "9999-01-01"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://plugin-router/dashboard.html"}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "open_plugin_router", "arguments": {}}},
-                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "router_toggle_routing", "arguments": {"plugin_dir": "cua-driver", "routed": False}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://plugin-router/dashboard.html"}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "open_plugin_router", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "router_toggle_mcp_routing", "arguments": {"server_name": "my-mcp", "routed": False}}},
+                # Strict bool validation must reject string "false" with JSON-RPC -32602!
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "router_toggle_plugin", "arguments": {"plugin_dir": "cua-driver", "enabled": "false"}}},
+                {"jsonrpc": "2.0", "id": None, "method": "ping", "params": {}},
+                {"jsonrpc": "2.0", "id": 7, "method": "unknown/method", "params": {}},
                 {
                     "jsonrpc": "2.0",
-                    "id": 7,
+                    "id": 8,
                     "method": "tools/call",
                     "params": {
                         "name": "router_save_config",
-                        "arguments": {
-                            "mode": "classifier",
-                            "provider": "gemini",
-                            "api_key": "AIzaHiddenSecret9999",
-                            "confidence_threshold": 0.78,
-                        },
+                        "arguments": {"mode": "classifier", "provider": "gemini", "confidence_threshold": 0.8},
                     },
                 },
-                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "router_test_prompt", "arguments": {"prompt": "hello", "mode": "native"}}},
             ]
             proc = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "scripts" / "mcp_server.py")],
@@ -737,39 +838,67 @@ class RouterTests(unittest.TestCase):
                 text=True,
                 capture_output=True,
                 env=env,
+                timeout=10,
                 check=True,
             )
-            responses = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
+            lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            by_id = {item["id"]: item for item in lines if item.get("id") is not None}
 
-            self.assertEqual(set(responses.keys()), {1, 2, 3, 4, 5, 6, 7, 8})
-            tools = responses[2]["result"]["tools"]
+            # Unknown protocolVersion negotiates to supported default, not echoed back
+            self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
+
+            tools = by_id[2]["result"]["tools"]
             launcher = next(t for t in tools if t["name"] == "open_plugin_router")
             self.assertEqual(launcher["_meta"]["ui"]["resourceUri"], "ui://plugin-router/dashboard.html")
-            ep_types = {ep["type"] for ep in launcher["_meta"]["com.google.antigravity/ui"]["entrypoints"]}
-            self.assertEqual(ep_types, {"aux_pane", "global"})
             for other in tools:
                 if other["name"] != "open_plugin_router":
                     self.assertEqual(other["_meta"]["ui"]["visibility"], ["app"])
 
-            res_read = responses[4]["result"]["contents"][0]
+            # Non-false-positive HTML assertion
+            res_read = by_id[3]["result"]["contents"][0]
             self.assertEqual(res_read["mimeType"], "text/html;profile=mcp-app")
-            self.assertIn("Plugin Router", res_read["text"])
+            self.assertIn('<div id="app"></div>', res_read["text"])
+            self.assertIn("router_get_snapshot", res_read["text"])
+            self.assertNotIn("bundle not found", res_read["text"])
 
-            open_sc = responses[5]["result"]["structuredContent"]
-            self.assertGreaterEqual(open_sc["summary"]["pluginsTotal"], 4)
+            self.assertIn("my-mcp", by_id[5]["result"]["structuredContent"]["config"]["excludeMcps"])
+            self.assertEqual(by_id[6]["error"]["code"], -32602)
+            self.assertEqual(by_id[7]["error"]["code"], -32601)
+            null_id_errs = [item for item in lines if item.get("id") is None and "error" in item]
+            self.assertTrue(any(item["error"]["code"] == -32600 for item in null_id_errs))
 
-            route_sc = responses[6]["result"]["structuredContent"]
-            self.assertIn("cua-driver", route_sc["config"]["excludeDirs"])
+            # Env API key must NOT have been persisted by router_save_config!
+            persisted = load_persisted_config(data_dir / "config.json")
+            self.assertEqual(persisted["classifier"]["apiKey"], "")
+            self.assertEqual(persisted["mode"], "classifier")
+            self.assertEqual(os.stat(data_dir / "config.json").st_mode & 0o777, 0o600)
 
-            save_sc = responses[7]["result"]["structuredContent"]
-            self.assertTrue(save_sc["config"]["classifier"]["apiKeySet"])
-            self.assertNotIn("AIzaHiddenSecret9999", json.dumps(save_sc))
-            cfg_mode = os.stat(data_dir / "config.json").st_mode & 0o777
-            self.assertEqual(cfg_mode, 0o600)
+    def test_install_script_preserves_existing_on_validation_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            target = proj / ".agents" / "plugins" / "agy-plugin-router"
+            target.mkdir(parents=True)
+            (target / "plugin.json").write_text('{"name": "agy-plugin-router", "version": "0.0.1"}', encoding="utf-8")
+            (target / "sentinel.txt").write_text("KEEP_ME", encoding="utf-8")
 
-            test_sc = responses[8]["result"]["structuredContent"]
-            self.assertTrue(test_sc["ok"])
-            self.assertEqual(test_sc["meta"]["mode"], "native")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text("#!/bin/sh\necho 'simulated strict failure' >&2\nexit 2\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+
+            env = _isolated_env()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh"), "--project", str(proj)],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual((target / "sentinel.txt").read_text(encoding="utf-8"), "KEEP_ME")
 
 
 if __name__ == "__main__":

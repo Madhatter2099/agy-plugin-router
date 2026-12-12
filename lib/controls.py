@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -9,7 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from lib.config import get_config_path, load_config, resolve_runtime_mode, save_config
+from lib.config import (
+    get_active_env_overrides,
+    get_config_path,
+    load_effective_config,
+    load_persisted_config,
+    resolve_runtime_mode,
+    update_persisted_config,
+)
 from lib.inventory import (
     discover_plugins,
     discover_standalone_mcps,
@@ -33,6 +42,45 @@ def find_agy_binary() -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def resolve_workspace_paths(explicit_paths: list[str] | None = None) -> list[str]:
+    """Resolve active workspace directories from args, env vars, or cwd."""
+    candidates: list[str] = []
+    for item in explicit_paths or []:
+        if str(item).strip():
+            candidates.append(str(item).strip())
+
+    if not candidates:
+        for env_key in ("AGY_ROUTER_WORKSPACES", "ANTIGRAVITY_WORKSPACE_PATHS"):
+            raw = os.environ.get(env_key, "").strip()
+            if not raw:
+                continue
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        candidates.extend(str(x).strip() for x in parsed if str(x).strip())
+                        continue
+                except Exception:
+                    pass
+            candidates.extend(part.strip() for part in raw.split(os.pathsep) if part.strip())
+
+    if not candidates:
+        try:
+            cwd = os.getcwd()
+            if cwd:
+                candidates.append(cwd)
+        except Exception:
+            pass
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in candidates:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return deduped
 
 
 def _mask_secret(secret: str) -> str:
@@ -132,22 +180,43 @@ def toggle_standalone_mcp(server_name: str, enabled: bool) -> dict[str, Any]:
 
 
 def toggle_plugin_routing(plugin_dir: str, routed: bool, config_path: Path | None = None) -> dict[str, Any]:
-    """Include or exclude a plugin directory in Plugin Router's excludeDirs list."""
+    """Include or exclude a plugin directory in persisted excludeDirs (never leaking env vars)."""
     cleaned = (plugin_dir or "").strip()
     if not cleaned or not PLUGIN_DIR_RE.match(cleaned):
         return {"ok": False, "error": f"无效插件目录标识: {plugin_dir!r}"}
     if cleaned == "agy-plugin-router":
         return {"ok": False, "error": "Plugin Router 自身不参与按需路由列表。"}
 
-    cfg = load_config(config_path)
-    exclude_set = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
-    if routed:
-        exclude_set.discard(cleaned)
-    else:
-        exclude_set.add(cleaned)
-    cfg["excludeDirs"] = sorted(exclude_set)
-    save_config(cfg, config_path)
-    return {"ok": True, "pluginDir": cleaned, "routed": routed, "excludeDirs": cfg["excludeDirs"]}
+    def _mutate(cfg: dict[str, Any]) -> dict[str, Any]:
+        exclude_set = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
+        if routed:
+            exclude_set.discard(cleaned)
+        else:
+            exclude_set.add(cleaned)
+        cfg["excludeDirs"] = sorted(exclude_set)
+        return cfg
+
+    updated = update_persisted_config(_mutate, config_path=config_path)
+    return {"ok": True, "pluginDir": cleaned, "routed": routed, "excludeDirs": updated["excludeDirs"]}
+
+
+def toggle_mcp_routing(server_name: str, routed: bool, config_path: Path | None = None) -> dict[str, Any]:
+    """Include or exclude a standalone MCP server in persisted excludeMcps."""
+    cleaned = (server_name or "").strip()
+    if not cleaned or not MCP_NAME_RE.match(cleaned):
+        return {"ok": False, "error": f"无效 MCP 服务名: {server_name!r}"}
+
+    def _mutate(cfg: dict[str, Any]) -> dict[str, Any]:
+        exclude_set = set(cfg.get("excludeMcps") or [])
+        if routed:
+            exclude_set.discard(cleaned)
+        else:
+            exclude_set.add(cleaned)
+        cfg["excludeMcps"] = sorted(exclude_set)
+        return cfg
+
+    updated = update_persisted_config(_mutate, config_path=config_path)
+    return {"ok": True, "serverName": cleaned, "routed": routed, "excludeMcps": updated["excludeMcps"]}
 
 
 def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -178,13 +247,17 @@ def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[s
             name, target, state_word = m.group(1), m.group(2), (m.group(3) or "").lower()
             parsed.append(
                 {
+                    "id": f"global:{name}",
                     "name": name,
                     "scope": "global",
                     "transport": "http" if target.startswith(("http://", "https://")) else "stdio",
                     "target": target[:100],
                     "disabled": state_word == "disabled",
                     "configPath": "~/.gemini/config/mcp_config.json",
+                    "shadowsGlobal": False,
                     "canToggle": True,
+                    "toolCount": 0,
+                    "toolSummaries": [],
                 }
             )
         return parsed
@@ -200,23 +273,32 @@ def collect_dashboard_snapshot(
     config_path: Path | None = None,
     gemini_config_dir: Path | None = None,
     agents_dir: Path | None = None,
+    mcp_cache_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Collect live plugins, bundled/standalone MCPs, skills, and masked router config."""
-    cfg = load_config(config_path)
-    native_cfg = cfg.get("native", {}) if isinstance(cfg.get("native"), dict) else {}
-    classifier_cfg = cfg.get("classifier", {}) if isinstance(cfg.get("classifier"), dict) else {}
-    guard_cfg = cfg.get("guard", {}) if isinstance(cfg.get("guard"), dict) else {}
+    """Collect live plugins, bundled/standalone MCPs, skills, and masked config."""
+    resolved_ws = resolve_workspace_paths(workspace_paths)
+    persisted_cfg = load_persisted_config(config_path)
+    effective_cfg = load_effective_config(config_path)
+    env_overrides = get_active_env_overrides()
 
-    eff_include_builtin = bool(native_cfg.get("includeBuiltin", False)) if include_builtin is None else bool(include_builtin)
-    eff_mode, eff_provider = resolve_runtime_mode(cfg)
-    exclude_dirs = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
+    native_cfg = persisted_cfg.get("native", {}) if isinstance(persisted_cfg.get("native"), dict) else {}
+    classifier_cfg = persisted_cfg.get("classifier", {}) if isinstance(persisted_cfg.get("classifier"), dict) else {}
+    guard_cfg = persisted_cfg.get("guard", {}) if isinstance(persisted_cfg.get("guard"), dict) else {}
+
+    eff_include_builtin = (
+        bool(native_cfg.get("includeBuiltin", False)) if include_builtin is None else bool(include_builtin)
+    )
+    eff_mode, eff_provider = resolve_runtime_mode(effective_cfg)
+    exclude_dirs = set(persisted_cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
+    exclude_mcps = set(persisted_cfg.get("excludeMcps") or [])
 
     inv = discover_plugins(
-        workspace_paths=workspace_paths,
+        workspace_paths=resolved_ws,
         include_builtin=eff_include_builtin,
         exclude_dirs=[],
         gemini_config_dir=gemini_config_dir,
         include_self=True,
+        mcp_cache_root=mcp_cache_root,
     )
 
     plugins_out: list[dict[str, Any]] = []
@@ -282,12 +364,24 @@ def collect_dashboard_snapshot(
                 }
             )
 
-    standalone_mcps = discover_standalone_mcps(workspace_paths=workspace_paths, gemini_config_dir=gemini_config_dir)
+    standalone_mcps_raw = discover_standalone_mcps(
+        workspace_paths=resolved_ws,
+        gemini_config_dir=gemini_config_dir,
+        mcp_cache_root=mcp_cache_root,
+    )
     if gemini_config_dir is None:
-        standalone_mcps = _reconcile_mcp_via_cli(standalone_mcps)
+        standalone_mcps_raw = _reconcile_mcp_via_cli(standalone_mcps_raw)
+
+    standalone_mcps = [
+        {
+            **m,
+            "routed": m["name"] not in exclude_mcps,
+        }
+        for m in standalone_mcps_raw
+    ]
 
     standalone_skills = discover_standalone_skills(
-        workspace_paths=workspace_paths,
+        workspace_paths=resolved_ws,
         gemini_config_dir=gemini_config_dir,
         agents_dir=agents_dir,
     )
@@ -303,6 +397,7 @@ def collect_dashboard_snapshot(
     return {
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "discoverySource": inv["source"],
+        "workspacePaths": resolved_ws,
         "agyAvailable": find_agy_binary() is not None,
         "notice": notice,
         "noticeLevel": notice_level,
@@ -324,9 +419,10 @@ def collect_dashboard_snapshot(
         "standaloneSkills": standalone_skills,
         "config": {
             "configPath": str(config_path or get_config_path()),
-            "mode": cfg.get("mode", "auto"),
+            "mode": persisted_cfg.get("mode", "auto"),
             "effectiveMode": eff_mode,
             "effectiveProvider": eff_provider,
+            "envOverrides": env_overrides,
             "native": {
                 "refreshIntervalSteps": int(native_cfg.get("refreshIntervalSteps", 20)),
                 "includeBuiltin": eff_include_builtin,
@@ -347,5 +443,6 @@ def collect_dashboard_snapshot(
                 "enabled": bool(guard_cfg.get("enabled", True)),
             },
             "excludeDirs": sorted(exclude_dirs),
+            "excludeMcps": sorted(exclude_mcps),
         },
     }

@@ -12,50 +12,72 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from lib.classifier import classify_intent
-from lib.config import load_config, resolve_runtime_mode
-from lib.inventory import build_native_instruction, discover_plugins
-from lib.state import get_conv_state, get_state_path, load_state, save_state
+from lib.config import load_effective_config, resolve_runtime_mode
+from lib.inventory import build_native_instruction, discover_routable_targets
+from lib.state import get_conv_state, get_state_path, locked_state
 
 
-def _snapshot_items(disabled_plugins: list[dict]) -> list[dict]:
+def _snapshot_plugins(disabled_plugins: list[dict]) -> list[dict]:
     return [
         {"dir": p["dir"], "displayName": p["displayName"]}
         for p in disabled_plugins
     ]
 
 
+def _snapshot_mcps(disabled_mcps: list[dict]) -> list[dict]:
+    return [
+        {"name": m["name"], "scope": m.get("scope", "global")}
+        for m in disabled_mcps
+    ]
+
+
+def _safe_int(raw: object, default: int = 0) -> int:
+    try:
+        return int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _build_classifier_step(matches: list[dict], render_markdown: bool) -> dict:
     lines = [
         "[Plugin Router — Classifier Match]",
-        "The intent router detected disabled plugin(s) matching the user's request:",
+        "The intent router detected disabled capability target(s) matching the user's request:",
     ]
     md_links: list[str] = []
     for item in matches:
-        p_dir = item["dir"]
-        display = item.get("displayName") or p_dir
-        conf = item.get("confidence", 0.0)
+        conf = float(item.get("confidence", 0.0))
         reason = item.get("reason") or "Capability match"
-        link = f"[{display}](customization://{p_dir})"
-        lines.append(f"- {link} (confidence={conf:.2f}): {reason}")
-        md_links.append(f"{link} — {reason}")
+        if item.get("kind") == "mcp":
+            m_name = str(item.get("name") or item.get("displayName") or "")
+            lines.append(
+                f"- Standalone MCP `{m_name}` (confidence={conf:.2f}): {reason} "
+                f"— enable in Plugin Router sidebar UI or `agy mcp enable {m_name}`"
+            )
+            md_links.append(f"独立 MCP `{m_name}`（请在 Plugin Router 面板或 CLI 开启）— {reason}")
+        else:
+            p_dir = str(item.get("dir") or "")
+            display = str(item.get("displayName") or p_dir)
+            link = f"[{display}](customization://{p_dir})"
+            lines.append(f"- {link} (confidence={conf:.2f}): {reason}")
+            md_links.append(f"{link} — {reason}")
 
     lines.append(
         "\nAction required BEFORE calling workaround tools (such as search_web, browser, or run_command): "
-        "show the clickable customization link(s) above and call `ask_question` with options "
-        '"Enable matched plugin (Recommended)" and "Continue with built-in tools".'
+        "present the matching plugin link(s) or standalone MCP enable guidance above and call `ask_question` with options "
+        '"Enable matched capability (Recommended)" and "Continue with built-in tools".'
     )
 
     sys_msg_obj: dict = {"systemMessage": "\n".join(lines)}
     if render_markdown:
-        banner = "检测到可使用的已关闭插件：" + "；".join(md_links)
+        banner = "检测到可使用的已关闭能力：" + "；".join(md_links)
         sys_msg_obj["metadata"] = {"user_markdown": banner}
     return {"systemMessage": sys_msg_obj}
 
 
 def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, dict]:
     """Execute PreInvocation routing and return (hook_output, debug_meta)."""
-    cfg = cfg or load_config()
-    invocation_num = int(payload.get("invocationNum", 0) or 0)
+    cfg = cfg or load_effective_config()
+    invocation_num = _safe_int(payload.get("invocationNum", 0), 0)
     if invocation_num != 0:
         return ({}, {"skipped": "non_zero_invocation"})
 
@@ -64,101 +86,166 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
     classifier_cfg = cfg.get("classifier", {}) if isinstance(cfg.get("classifier"), dict) else {}
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
 
-    inv = discover_plugins(
-        workspace_paths=ws_paths,
-        include_builtin=bool(native_cfg.get("includeBuiltin", False)),
-        exclude_dirs=cfg.get("excludeDirs") if isinstance(cfg.get("excludeDirs"), list) else None,
-    )
-    disabled = inv["disabled"]
+    targets = discover_routable_targets(workspace_paths=ws_paths, cfg=cfg)
+    disabled_plugins = targets["disabledPlugins"]
+    disabled_mcps = targets["disabledMcps"]
+    catalog_digest = targets["catalogDigest"]
 
     conv_id = str(payload.get("conversationId") or "default")
-    initial_steps = int(payload.get("initialNumSteps", 0) or 0)
+    initial_steps = _safe_int(payload.get("initialNumSteps", 0), 0)
     state_path = get_state_path(payload)
-    state = load_state(state_path)
-    conv = get_conv_state(state, conv_id)
 
-    conv["disabledSnapshot"] = _snapshot_items(disabled)
-    conv["activeTurn"] = {
-        "turnStartStep": initial_steps,
-        "mode": mode,
-        "matched": [],
-        "asked": False,
-        "guardPrompted": False,
-    }
+    with locked_state(state_path) as state:
+        conv = get_conv_state(state, conv_id)
+        conv["disabledSnapshot"] = _snapshot_plugins(disabled_plugins)
+        conv["disabledMcpSnapshot"] = _snapshot_mcps(disabled_mcps)
+        conv["activeTurn"] = {
+            "turnStartStep": initial_steps,
+            "mode": mode,
+            "effectiveTurnMode": mode,
+            "fallbackReason": "",
+            "matched": [],
+            "asked": False,
+            "guardPrompted": False,
+        }
 
-    if not disabled:
-        save_state(state_path, state)
-        return ({}, {"mode": mode, "provider": provider, "disabledCount": 0})
+        if not disabled_plugins and not disabled_mcps:
+            conv["initialCatalogInjected"] = False
+            conv["lastCatalogDigest"] = ""
+            conv["lastEffectiveMode"] = mode
+            return ({}, {"mode": mode, "provider": provider, "disabledCount": 0, "disabledMcpCount": 0})
 
-    refresh_interval = max(1, int(native_cfg.get("refreshIntervalSteps", 20)))
-    already_injected = bool(conv.get("initialCatalogInjected", False))
-    last_refresh = int(conv.get("lastRefreshStep", 0) or 0)
+        refresh_interval = max(1, _safe_int(native_cfg.get("refreshIntervalSteps", 20), 20))
+        already_injected = bool(conv.get("initialCatalogInjected", False))
+        last_refresh = _safe_int(conv.get("lastRefreshStep", 0), 0)
+        last_digest = str(conv.get("lastCatalogDigest") or "")
+        last_eff_mode = str(conv.get("lastEffectiveMode") or "")
 
-    if mode == "native":
-        if not already_injected or (initial_steps - last_refresh) >= refresh_interval:
-            conv["initialCatalogInjected"] = True
-            conv["lastRefreshStep"] = initial_steps
-            save_state(state_path, state)
-            msg = build_native_instruction(disabled, cfg, is_refresh=already_injected)
+        digest_changed = catalog_digest != last_digest
+        step_rolled_back = initial_steps < last_refresh
+        interval_due = (initial_steps - last_refresh) >= refresh_interval
+
+        if mode == "native":
+            conv["lastEffectiveMode"] = "native"
+            if not already_injected or digest_changed or step_rolled_back or interval_due:
+                is_refresh = already_injected
+                conv["initialCatalogInjected"] = True
+                conv["lastRefreshStep"] = initial_steps
+                conv["lastCatalogDigest"] = catalog_digest
+                msg = build_native_instruction(
+                    disabled_plugins,
+                    cfg,
+                    is_refresh=is_refresh,
+                    disabled_mcps=disabled_mcps,
+                )
+                return (
+                    {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]},
+                    {
+                        "mode": mode,
+                        "provider": provider,
+                        "action": "inject_native",
+                        "digestChanged": digest_changed,
+                        "stepRolledBack": step_rolled_back,
+                        "disabledCount": len(disabled_plugins),
+                        "disabledMcpCount": len(disabled_mcps),
+                    },
+                )
             return (
-                {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]},
-                {"mode": mode, "provider": provider, "action": "inject_native", "disabledCount": len(disabled)},
-            )
-        save_state(state_path, state)
-        return ({}, {"mode": mode, "provider": provider, "action": "noop_debounced", "disabledCount": len(disabled)})
-
-    # Mode B: Classifier
-    user_input = str(payload.get("lastUserInput") or "")
-    res = classify_intent(user_input, disabled, cfg)
-    if res.get("ok") and res.get("matched"):
-        conv["activeTurn"]["matched"] = res["matched"]
-        save_state(state_path, state)
-        step = _build_classifier_step(
-            res["matched"],
-            render_markdown=bool(classifier_cfg.get("renderUserMarkdown", True)),
-        )
-        return (
-            {"injectSteps": [step]},
-            {
-                "mode": mode,
-                "provider": res.get("provider", provider),
-                "model": res.get("model", ""),
-                "latencyMs": res.get("latencyMs", 0),
-                "matched": res["matched"],
-                "disabledCount": len(disabled),
-            },
-        )
-
-    if not res.get("ok") and bool(classifier_cfg.get("fallbackToNativeOnError", True)):
-        if not already_injected or (initial_steps - last_refresh) >= refresh_interval:
-            conv["initialCatalogInjected"] = True
-            conv["lastRefreshStep"] = initial_steps
-            save_state(state_path, state)
-            msg = build_native_instruction(disabled, cfg, is_refresh=already_injected)
-            return (
-                {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]},
+                {},
                 {
                     "mode": mode,
-                    "fallback": "native",
+                    "provider": provider,
+                    "action": "noop_debounced",
+                    "disabledCount": len(disabled_plugins),
+                    "disabledMcpCount": len(disabled_mcps),
+                },
+            )
+
+        # Mode B: Classifier
+        user_input = str(payload.get("lastUserInput") or "")
+        res = classify_intent(user_input, disabled_plugins, cfg, disabled_mcps=disabled_mcps)
+        if res.get("ok") and res.get("matched"):
+            conv["activeTurn"]["matched"] = res["matched"]
+            conv["lastEffectiveMode"] = "classifier"
+            step = _build_classifier_step(
+                res["matched"],
+                render_markdown=bool(classifier_cfg.get("renderUserMarkdown", True)),
+            )
+            return (
+                {"injectSteps": [step]},
+                {
+                    "mode": mode,
+                    "provider": res.get("provider", provider),
+                    "model": res.get("model", ""),
+                    "latencyMs": res.get("latencyMs", 0),
+                    "matched": res["matched"],
+                    "disabledCount": len(disabled_plugins),
+                    "disabledMcpCount": len(disabled_mcps),
+                },
+            )
+
+        # Decoupled fallback to Native when classifier errors out
+        if not res.get("ok") and bool(classifier_cfg.get("fallbackToNativeOnError", True)):
+            conv["activeTurn"]["effectiveTurnMode"] = "native"
+            conv["activeTurn"]["fallbackReason"] = str(res.get("errorType") or "error")
+            need_catalog = (
+                (not already_injected)
+                or digest_changed
+                or step_rolled_back
+                or interval_due
+                or (last_eff_mode != "native")
+            )
+            conv["lastEffectiveMode"] = "native"
+            if need_catalog:
+                is_refresh = already_injected
+                conv["initialCatalogInjected"] = True
+                conv["lastRefreshStep"] = initial_steps
+                conv["lastCatalogDigest"] = catalog_digest
+                msg = build_native_instruction(
+                    disabled_plugins,
+                    cfg,
+                    is_refresh=is_refresh,
+                    disabled_mcps=disabled_mcps,
+                )
+                return (
+                    {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]},
+                    {
+                        "mode": mode,
+                        "effectiveTurnMode": "native",
+                        "fallback": "native",
+                        "errorType": res.get("errorType", "error"),
+                        "error": res.get("error", ""),
+                        "latencyMs": res.get("latencyMs", 0),
+                    },
+                )
+            return (
+                {},
+                {
+                    "mode": mode,
+                    "effectiveTurnMode": "native",
+                    "fallback": "native_reused_recent_catalog",
+                    "errorType": res.get("errorType", "error"),
                     "error": res.get("error", ""),
                     "latencyMs": res.get("latencyMs", 0),
                 },
             )
 
-    save_state(state_path, state)
-    return (
-        {},
-        {
-            "mode": mode,
-            "provider": res.get("provider", provider),
-            "model": res.get("model", ""),
-            "latencyMs": res.get("latencyMs", 0),
-            "matched": [],
-            "skipped": bool(res.get("skipped", False)),
-            "error": res.get("error", ""),
-            "disabledCount": len(disabled),
-        },
-    )
+        conv["lastEffectiveMode"] = "classifier"
+        return (
+            {},
+            {
+                "mode": mode,
+                "provider": res.get("provider", provider),
+                "model": res.get("model", ""),
+                "latencyMs": res.get("latencyMs", 0),
+                "matched": [],
+                "skipped": bool(res.get("skipped", False)),
+                "errorType": res.get("errorType", ""),
+                "error": res.get("error", ""),
+                "disabledCount": len(disabled_plugins),
+                "disabledMcpCount": len(disabled_mcps),
+            },
+        )
 
 
 def main() -> None:

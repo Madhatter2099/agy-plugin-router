@@ -1,11 +1,11 @@
-"""PreToolUse bypass guard for Mode A and Mode B."""
+"""PreToolUse bypass guard for Mode A and Mode B (plugins & standalone MCPs)."""
 
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from lib.state import get_conv_state, get_state_path, load_state, save_state
+from lib.state import get_conv_state, get_state_path, locked_state
 
 WORKAROUND_RULES: list[dict[str, Any]] = [
     {
@@ -63,12 +63,18 @@ def _is_potential_bypass_tool(tool_name: str, args: dict[str, Any]) -> bool:
     return False
 
 
+def _format_match_target(m: dict[str, Any]) -> str:
+    if m.get("kind") == "mcp" or (not m.get("dir") and m.get("name")):
+        m_name = str(m.get("name") or m.get("displayName") or "")
+        return f"独立 MCP `{m_name}`（可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启）"
+    p_dir = str(m.get("dir") or "")
+    display = str(m.get("displayName") or p_dir)
+    return f"[{display}](customization://{p_dir})"
+
+
 def _format_links(matches: list[dict[str, Any]]) -> str:
-    return " / ".join(
-        f"[{m.get('displayName') or m['dir']}](customization://{m['dir']})"
-        for m in matches
-        if m.get("dir")
-    )
+    parts = [_format_match_target(m) for m in matches if m.get("dir") or m.get("name")]
+    return " / ".join(parts)
 
 
 def evaluate_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -83,75 +89,98 @@ def evaluate_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
 
     conv_id = str(payload.get("conversationId") or "default")
     state_path = get_state_path(payload)
-    state = load_state(state_path)
-    conv = get_conv_state(state, conv_id)
-    active_turn = conv.setdefault("activeTurn", {})
+    raw_step_idx = payload.get("stepIdx")
+    try:
+        step_idx = int(raw_step_idx) if raw_step_idx is not None else None
+    except (TypeError, ValueError):
+        step_idx = None
 
-    if "question" in tool_name.lower():
-        active_turn["asked"] = True
-        save_state(state_path, state)
-        return {"decision": "allow"}
+    with locked_state(state_path) as state:
+        conv = get_conv_state(state, conv_id)
+        active_turn = conv.setdefault("activeTurn", {})
 
-    asked = bool(active_turn.get("asked", False))
-    if asked:
-        return {"decision": "allow"}
+        if "question" in tool_name.lower():
+            active_turn["asked"] = True
+            return {"decision": "allow"}
 
-    # Mode B active-turn guard: block silent bypass before ask_question is shown
-    if (
-        active_turn.get("mode") == "classifier"
-        and active_turn.get("matched")
-        and not active_turn.get("guardPrompted", False)
-        and _is_potential_bypass_tool(tool_name, args)
-    ):
-        matches = [m for m in active_turn["matched"] if isinstance(m, dict) and m.get("dir")]
-        if matches:
-            active_turn["guardPrompted"] = True
-            save_state(state_path, state)
-            links = _format_links(matches)
-            return {
-                "decision": "ask",
-                "reason": (
-                    f"Plugin Router 拦截：本轮已匹配关闭插件 {links}，但尚未向用户弹窗确认。"
-                    "请先询问用户是否开启该插件，或确认继续使用内置工具。"
-                ),
+        asked = bool(active_turn.get("asked", False))
+        if asked:
+            return {"decision": "allow"}
+
+        turn_start_step = int(active_turn.get("turnStartStep", 0) or 0)
+        turn_is_fresh = step_idx is None or step_idx >= turn_start_step
+        turn_mode = str(active_turn.get("effectiveTurnMode") or active_turn.get("mode") or "native")
+
+        # Mode B active-turn guard: warn before silent bypass if ask_question hasn't run
+        if (
+            turn_is_fresh
+            and turn_mode == "classifier"
+            and active_turn.get("matched")
+            and not active_turn.get("guardPrompted", False)
+            and _is_potential_bypass_tool(tool_name, args)
+        ):
+            matches = [m for m in active_turn["matched"] if isinstance(m, dict) and (m.get("dir") or m.get("name"))]
+            if matches:
+                active_turn["guardPrompted"] = True
+                links = _format_links(matches)
+                return {
+                    "decision": "ask",
+                    "reason": (
+                        f"Plugin Router 拦截：本轮已匹配关闭能力 {links}，但尚未向用户弹窗确认。"
+                        "请先询问用户是否开启，或确认继续使用内置工具。"
+                    ),
+                }
+
+        # High-precision CLI workaround guard (active in both Mode A and Mode B)
+        if tool_name == "run_command":
+            cmd = str(args.get("CommandLine") or args.get("command") or "")
+            disabled_plugins = {
+                str(item.get("dir")): item
+                for item in conv.get("disabledSnapshot", [])
+                if isinstance(item, dict) and item.get("dir")
             }
-
-    # Mode A & B high-precision CLI workaround guard
-    if tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or args.get("command") or "")
-        disabled_snapshot = {
-            str(item.get("dir")): item
-            for item in conv.get("disabledSnapshot", [])
-            if isinstance(item, dict) and item.get("dir")
-        }
-        if cmd and disabled_snapshot:
-            for rule in WORKAROUND_RULES:
-                p_dir = rule["pluginDir"]
-                if p_dir in disabled_snapshot and rule["pattern"].search(cmd):
-                    display = disabled_snapshot[p_dir].get("displayName") or rule["displayName"]
-                    return {
-                        "decision": "ask",
-                        "reason": (
-                            f"Plugin Router 拦截：{rule['message']}"
-                            f" 请前往 [{display}](customization://{p_dir}) 开启后再重试，或手动允许本次命令。"
-                        ),
-                    }
-            for custom in guard_cfg.get("customRules", []):
-                if not isinstance(custom, dict):
-                    continue
-                p_dir = str(custom.get("pluginDir") or "").strip()
-                pat_raw = str(custom.get("pattern") or "").strip()
-                if not p_dir or not pat_raw or p_dir not in disabled_snapshot:
-                    continue
-                try:
-                    if re.search(pat_raw, cmd, re.IGNORECASE):
-                        display = disabled_snapshot[p_dir].get("displayName") or p_dir
+            disabled_mcps = {
+                str(item.get("name")): item
+                for item in conv.get("disabledMcpSnapshot", [])
+                if isinstance(item, dict) and item.get("name")
+            }
+            if cmd and (disabled_plugins or disabled_mcps):
+                for rule in WORKAROUND_RULES:
+                    p_dir = rule["pluginDir"]
+                    if p_dir in disabled_plugins and rule["pattern"].search(cmd):
+                        display = disabled_plugins[p_dir].get("displayName") or rule["displayName"]
+                        return {
+                            "decision": "ask",
+                            "reason": (
+                                f"Plugin Router 拦截：{rule['message']}"
+                                f" 请前往 [{display}](customization://{p_dir}) 开启后再重试，或手动允许本次命令。"
+                            ),
+                        }
+                for custom in guard_cfg.get("customRules", []):
+                    if not isinstance(custom, dict):
+                        continue
+                    p_dir = str(custom.get("pluginDir") or "").strip()
+                    m_name = str(custom.get("mcpName") or "").strip()
+                    pat_raw = str(custom.get("pattern") or "").strip()
+                    if not pat_raw:
+                        continue
+                    try:
+                        if not re.search(pat_raw, cmd, re.IGNORECASE):
+                            continue
+                    except re.error:
+                        continue
+                    if p_dir and p_dir in disabled_plugins:
+                        display = disabled_plugins[p_dir].get("displayName") or p_dir
                         msg = str(custom.get("message") or f"检测到适用关闭插件 {display} 的绕行命令。")
                         return {
                             "decision": "ask",
                             "reason": f"Plugin Router 拦截：{msg} 链接：[{display}](customization://{p_dir})",
                         }
-                except re.error:
-                    continue
+                    if m_name and m_name in disabled_mcps:
+                        msg = str(custom.get("message") or f"检测到适用独立 MCP `{m_name}` 的绕行命令。")
+                        return {
+                            "decision": "ask",
+                            "reason": f"Plugin Router 拦截：{msg} 可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启。",
+                        }
 
     return {"decision": "allow"}
