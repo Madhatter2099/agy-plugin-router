@@ -91,25 +91,25 @@ def strip_jsonc(text: str) -> str:
 
 
 def workspace_uri_to_path(raw: str) -> Path:
-    """Convert a file:// URI or filesystem path into a decoded Path."""
+    """Convert a file:// URI or filesystem path into a Path (decoding ONLY URIs)."""
     cleaned = (raw or "").strip()
     if cleaned.startswith("file://"):
         parsed = urllib.parse.urlparse(cleaned)
         decoded = urllib.parse.unquote(parsed.path or cleaned[7:])
         return Path(decoded)
-    return Path(urllib.parse.unquote(cleaned))
+    return Path(cleaned).expanduser()
 
 
 def workspace_path_to_uri(raw: str) -> str:
-    """Normalize a workspace path or file:// URI into a properly encoded file:// URI."""
+    """Normalize a workspace path or file:// URI into an absolute encoded file:// URI."""
     cleaned = (raw or "").strip()
     if not cleaned:
         return ""
     if cleaned.startswith("file://"):
-        decoded_path = str(workspace_uri_to_path(cleaned))
+        abs_path = os.path.abspath(str(workspace_uri_to_path(cleaned)))
     else:
-        decoded_path = cleaned
-    return "file://" + urllib.parse.quote(decoded_path, safe="/:")
+        abs_path = os.path.abspath(str(Path(cleaned).expanduser()))
+    return "file://" + urllib.parse.quote(abs_path, safe="/:")
 
 
 def _extract_dir_from_path(raw_path: str) -> str:
@@ -145,16 +145,12 @@ def _read_cached_mcp_tools(
     mcp_cache_root: Path | None = None,
     max_tools: int = 6,
 ) -> tuple[int, list[str]]:
-    """Read cached MCP tool schemas from disk to enrich unknown plugins & standalone MCPs."""
+    """Read cached MCP tool schemas from the highest-priority matching cache dir."""
     cache_root = _get_mcp_cache_root(mcp_cache_root)
     if not cache_root.is_dir():
         return (0, [])
 
-    seen_tools: set[str] = set()
-    summaries: list[str] = []
-    total_files = 0
     seen_dirs: set[str] = set()
-
     for candidate in server_candidates:
         cand = (candidate or "").strip()
         if not cand or cand in seen_dirs:
@@ -164,14 +160,16 @@ def _read_cached_mcp_tools(
         if not srv_dir.is_dir():
             continue
         try:
-            json_files = sorted(srv_dir.glob("*.json"))
+            json_files = sorted(srv_dir.glob("*.json"))[:200]
         except Exception:
             continue
-        total_files += len(json_files)
+
+        seen_tools: set[str] = set()
+        summaries: list[str] = []
         for tool_file in json_files:
-            if len(summaries) >= max_tools:
-                break
             try:
+                if tool_file.stat().st_size > 131072:
+                    continue
                 raw = json.loads(tool_file.read_text(encoding="utf-8", errors="ignore"))
                 if not isinstance(raw, dict):
                     continue
@@ -179,12 +177,39 @@ def _read_cached_mcp_tools(
                 if not t_name or t_name in seen_tools:
                     continue
                 seen_tools.add(t_name)
-                t_desc = _clean_text(str(raw.get("description") or ""), max_chars=70)
-                summaries.append(f"{t_name}: {t_desc}" if t_desc else t_name)
+                if len(summaries) < max_tools:
+                    t_desc = _clean_text(str(raw.get("description") or ""), max_chars=70)
+                    summaries.append(f"{t_name}: {t_desc}" if t_desc else t_name)
             except Exception:
                 continue
+        if seen_tools:
+            return (len(seen_tools), summaries)
 
-    return (total_files, summaries)
+    return (0, [])
+
+
+def _read_plugin_cached_tools(
+    server_groups: list[list[str]],
+    mcp_cache_root: Path | None = None,
+    max_tools: int = 6,
+) -> tuple[int, list[str]]:
+    total_count = 0
+    all_summaries: list[str] = []
+    seen_summary_names: set[str] = set()
+    for candidates in server_groups:
+        cnt, sums = _read_cached_mcp_tools(
+            candidates,
+            mcp_cache_root=mcp_cache_root,
+            max_tools=max_tools,
+        )
+        total_count += cnt
+        for item in sums:
+            t_key = item.split(":", 1)[0].strip()
+            if t_key and t_key not in seen_summary_names:
+                seen_summary_names.add(t_key)
+                if len(all_summaries) < max_tools:
+                    all_summaries.append(item)
+    return (total_count, all_summaries)
 
 
 def _normalize_lsrpc_plugin(
@@ -216,7 +241,7 @@ def _normalize_lsrpc_plugin(
 
     mcp_raw = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), list) else []
     mcp_names: list[str] = []
-    mcp_cache_candidates: list[str] = []
+    mcp_cache_groups: list[list[str]] = []
     for item in mcp_raw:
         if not isinstance(item, dict):
             continue
@@ -225,12 +250,20 @@ def _normalize_lsrpc_plugin(
         m_name = orig_name or srv_name
         if m_name:
             mcp_names.append(m_name)
-        for cand in (srv_name, f"{name}_{orig_name}" if orig_name else "", f"{dir_name}_{orig_name}" if orig_name else "", orig_name):
-            if cand and cand not in mcp_cache_candidates:
-                mcp_cache_candidates.append(cand)
+        group: list[str] = []
+        for cand in (
+            srv_name,
+            f"{name}_{orig_name}" if orig_name else "",
+            f"{dir_name}_{orig_name}" if orig_name else "",
+            orig_name,
+        ):
+            if cand and cand not in group:
+                group.append(cand)
+        if group:
+            mcp_cache_groups.append(group)
 
-    mcp_tool_count, mcp_tool_summaries = _read_cached_mcp_tools(
-        mcp_cache_candidates,
+    mcp_tool_count, mcp_tool_summaries = _read_plugin_cached_tools(
+        mcp_cache_groups,
         mcp_cache_root=mcp_cache_root,
     )
 
@@ -373,7 +406,7 @@ def _read_plugin_dir(
                     skill_summaries.append(f"{s_name}: {s_desc}" if s_desc else s_name)
 
     mcp_names: list[str] = []
-    mcp_cache_candidates: list[str] = []
+    mcp_cache_groups: list[list[str]] = []
     mcp_path = plugin_dir / "mcp_config.json"
     if mcp_path.is_file():
         try:
@@ -382,14 +415,17 @@ def _read_plugin_dir(
             if isinstance(servers, dict):
                 mcp_names = [str(k) for k in servers.keys()]
                 for k in mcp_names:
+                    group: list[str] = []
                     for cand in (f"{name}_{k}", f"{dir_name}_{k}", k):
-                        if cand not in mcp_cache_candidates:
-                            mcp_cache_candidates.append(cand)
+                        if cand and cand not in group:
+                            group.append(cand)
+                    if group:
+                        mcp_cache_groups.append(group)
         except Exception:
             pass
 
-    mcp_tool_count, mcp_tool_summaries = _read_cached_mcp_tools(
-        mcp_cache_candidates,
+    mcp_tool_count, mcp_tool_summaries = _read_plugin_cached_tools(
+        mcp_cache_groups,
         mcp_cache_root=mcp_cache_root,
     )
 
@@ -446,7 +482,7 @@ def fetch_via_filesystem(
         if not plugins_root.is_dir():
             continue
         for child in sorted(plugins_root.iterdir()):
-            if not child.is_dir() or child.name in discovered:
+            if child.name.startswith(".") or not child.is_dir() or child.name in discovered:
                 continue
             item = _read_plugin_dir(
                 child,
@@ -458,6 +494,48 @@ def fetch_via_filesystem(
                 discovered[item["dir"]] = item
 
     return list(discovered.values())
+
+
+def _resolve_local_plugin_dirs(
+    workspace_paths: list[str] | None = None,
+    gemini_config_dir: Path | None = None,
+) -> dict[str, str]:
+    """Map unique local manifest names to actual directory names for RPC verification."""
+    root_cfg_dir = gemini_config_dir or (Path.home() / ".gemini" / "config")
+    scan_roots: list[Path] = []
+    for ws in workspace_paths or []:
+        if ws:
+            scan_roots.append(workspace_uri_to_path(ws) / ".agents" / "plugins")
+    scan_roots.append(root_cfg_dir / "plugins")
+
+    resolved: dict[str, str | None] = {}
+    for plugins_root in scan_roots:
+        if not plugins_root.is_dir():
+            continue
+        try:
+            children = sorted(plugins_root.iterdir())
+        except Exception:
+            continue
+        for child in children:
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            manifest_path = child / "plugin.json"
+            if not manifest_path.is_file():
+                continue
+            try:
+                manifest = json.loads(strip_jsonc(manifest_path.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+            if not isinstance(manifest, dict):
+                continue
+            m_name = str(manifest.get("name") or child.name).strip()
+            if not m_name:
+                continue
+            if m_name not in resolved:
+                resolved[m_name] = child.name
+            elif resolved[m_name] != child.name:
+                resolved[m_name] = None
+    return {k: v for k, v in resolved.items() if isinstance(v, str) and v}
 
 
 def discover_plugins(
@@ -482,6 +560,18 @@ def discover_plugins(
             mcp_cache_root=mcp_cache_root,
         )
         source = "filesystem"
+    else:
+        if any(not p.get("dirVerified") for p in plugins):
+            local_dirs = _resolve_local_plugin_dirs(
+                workspace_paths=workspace_paths,
+                gemini_config_dir=gemini_config_dir,
+            )
+            for p in plugins:
+                if not p.get("dirVerified"):
+                    mapped_dir = local_dirs.get(str(p.get("name") or ""))
+                    if mapped_dir:
+                        p["dir"] = mapped_dir
+                        p["dirVerified"] = True
 
     filtered: list[dict[str, Any]] = []
     for plugin in plugins:
@@ -502,6 +592,25 @@ def discover_plugins(
     }
 
 
+def _sanitize_mcp_display_target(raw_url: str, cmd: str) -> str:
+    """Return non-sensitive display target: stripped HTTP path or executable basename only."""
+    if raw_url:
+        try:
+            parsed = urllib.parse.urlparse(raw_url)
+            if parsed.scheme and parsed.hostname:
+                host = parsed.hostname
+                if parsed.port:
+                    host = f"{host}:{parsed.port}"
+                path = parsed.path or ""
+                return _clean_text(f"{parsed.scheme}://{host}{path}", max_chars=90)
+        except Exception:
+            pass
+        return "(http endpoint)"
+    if cmd:
+        return _clean_text(Path(cmd).name or cmd, max_chars=70)
+    return ""
+
+
 def discover_standalone_mcps(
     workspace_paths: list[str] | None = None,
     gemini_config_dir: Path | None = None,
@@ -515,56 +624,82 @@ def discover_standalone_mcps(
         if not ws:
             continue
         ws_cfg = workspace_uri_to_path(ws) / ".agents" / "mcp_config.json"
-        key = str(ws_cfg)
+        key = str(ws_cfg.resolve()) if ws_cfg.exists() else os.path.abspath(str(ws_cfg))
         if key not in seen_cfg_paths:
             seen_cfg_paths.add(key)
             candidates.append((ws_cfg, "workspace"))
     global_cfg = root_cfg_dir / "mcp_config.json"
-    if str(global_cfg) not in seen_cfg_paths:
+    global_key = str(global_cfg.resolve()) if global_cfg.exists() else os.path.abspath(str(global_cfg))
+    if global_key not in seen_cfg_paths:
         candidates.append((global_cfg, "global"))
 
-    by_name: dict[str, dict[str, Any]] = {}
+    global_names: set[str] = set()
+    try:
+        if global_cfg.is_file():
+            g_data = json.loads(strip_jsonc(global_cfg.read_text(encoding="utf-8")))
+            g_map = g_data.get("mcpServers") if isinstance(g_data, dict) else None
+            if isinstance(g_map, dict):
+                global_names = {str(k).strip() for k in g_map.keys() if str(k).strip()}
+    except Exception:
+        pass
+
+    discovered: list[dict[str, Any]] = []
+    seen_instances: set[tuple[str, str, str]] = set()
     for cfg_path, scope in candidates:
         try:
             if not cfg_path.is_file():
                 continue
+            resolved_cfg = str(cfg_path.resolve())
             data = json.loads(strip_jsonc(cfg_path.read_text(encoding="utf-8")))
             raw_map = data.get("mcpServers") if isinstance(data, dict) else None
             if not isinstance(raw_map, dict):
                 continue
+            scope_hash = hashlib.sha256(resolved_cfg.encode("utf-8")).hexdigest()[:8]
             for srv_name, entry in raw_map.items():
                 name = str(srv_name).strip()
                 if not name or not isinstance(entry, dict):
                     continue
-                if name in by_name:
-                    by_name[name]["shadowsGlobal"] = True
+                inst_key = (scope, resolved_cfg, name)
+                if inst_key in seen_instances:
                     continue
+                seen_instances.add(inst_key)
+
                 raw_url = str(entry.get("url") or entry.get("serverUrl") or "").strip()
                 cmd = str(entry.get("command") or "").strip()
-                args = entry.get("args") if isinstance(entry.get("args"), list) else []
                 transport = "http" if raw_url else "stdio"
-                target = raw_url if raw_url else " ".join([cmd] + [str(a) for a in args[:3]]).strip()
+                safe_target = _sanitize_mcp_display_target(raw_url, cmd)
+                desc = _clean_text(str(entry.get("description") or entry.get("summary") or ""), max_chars=140)
+                display_name = _clean_text(str(entry.get("displayName") or entry.get("title") or name), max_chars=80) or name
                 tool_count, tool_summaries = _read_cached_mcp_tools(
                     [name],
                     mcp_cache_root=mcp_cache_root,
                 )
-                by_name[name] = {
-                    "id": f"{scope}:{name}",
-                    "name": name,
-                    "scope": scope,
-                    "transport": transport,
-                    "target": _clean_text(target, max_chars=100),
-                    "disabled": bool(entry.get("disabled", False)),
-                    "configPath": str(cfg_path),
-                    "shadowsGlobal": False,
-                    "canToggle": True,
-                    "toolCount": tool_count,
-                    "toolSummaries": tool_summaries,
-                }
+                can_toggle = scope == "global"
+                blocked_reason = "" if can_toggle else "工作区级 MCP 暂不支持 CLI 直接切换，请在项目 .agents/mcp_config.json 中修改"
+                discovered.append(
+                    {
+                        "id": f"global:{name}" if scope == "global" else f"workspace:{scope_hash}:{name}",
+                        "name": name,
+                        "displayName": display_name,
+                        "description": desc,
+                        "scope": scope,
+                        "transport": transport,
+                        "target": safe_target,
+                        "disabled": bool(entry.get("disabled", False)),
+                        "configPath": str(cfg_path),
+                        "shadowsGlobal": bool(scope == "workspace" and name in global_names),
+                        "canToggle": can_toggle,
+                        "toggleBlockedReason": blocked_reason,
+                        "discoverySource": "file",
+                        "routedByHooks": True,
+                        "toolCount": tool_count,
+                        "toolSummaries": tool_summaries,
+                    }
+                )
         except Exception:
             continue
 
-    return sorted(by_name.values(), key=lambda item: (item["scope"], item["name"].lower()))
+    return sorted(discovered, key=lambda item: (item["scope"], item["name"].lower(), item["configPath"]))
 
 
 def discover_standalone_skills(
@@ -621,28 +756,38 @@ def discover_standalone_skills(
 def compute_catalog_digest(
     disabled_plugins: list[dict[str, Any]],
     disabled_mcps: list[dict[str, Any]] | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> str:
     """Compute stable SHA-256 digest of currently routable disabled targets."""
+    native_cfg = (cfg or {}).get("native", {}) if isinstance((cfg or {}).get("native"), dict) else {}
     canonical = {
         "plugins": [
             {
                 "dir": p["dir"],
+                "dirVerified": bool(p.get("dirVerified", True)),
                 "displayName": p["displayName"],
                 "description": p.get("description", ""),
-                "skills": p.get("skillNames", []),
-                "mcps": p.get("mcpNames", []),
+                "skills": sorted(p.get("skillNames", [])),
+                "mcps": sorted(p.get("mcpNames", [])),
+                "mcpTools": list(p.get("mcpToolSummaries", [])),
             }
             for p in sorted(disabled_plugins, key=lambda x: x["dir"])
         ],
         "mcps": [
             {
+                "id": m.get("id", m["name"]),
                 "name": m["name"],
                 "scope": m.get("scope", "global"),
-                "target": m.get("target", ""),
-                "tools": m.get("toolSummaries", []),
+                "transport": m.get("transport", "stdio"),
+                "description": m.get("description", ""),
+                "tools": list(m.get("toolSummaries", [])),
             }
-            for m in sorted(disabled_mcps or [], key=lambda x: x["name"])
+            for m in sorted(disabled_mcps or [], key=lambda x: (x.get("scope", "global"), x["name"], x.get("configPath", "")))
         ],
+        "render": {
+            "maxDescChars": int(native_cfg.get("maxDescChars", 110)),
+            "maxSkillsListed": int(native_cfg.get("maxSkillsListed", 4)),
+        },
     }
     encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -677,7 +822,7 @@ def discover_routable_targets(
         m for m in standalone_mcps
         if m.get("disabled") and m["name"] not in exclude_mcps
     ]
-    digest = compute_catalog_digest(inv["disabled"], disabled_mcps)
+    digest = compute_catalog_digest(inv["disabled"], disabled_mcps, cfg=cfg_obj)
     return {
         "source": inv["source"],
         "disabledPlugins": inv["disabled"],
@@ -692,7 +837,7 @@ def format_compact_catalog(
     max_desc_chars: int = 110,
     max_skills: int = 4,
 ) -> str:
-    """Format disabled plugins and standalone MCPs into a compact Markdown list."""
+    """Format disabled plugins and standalone MCPs into a compact, secret-free Markdown list."""
     lines: list[str] = []
     for p in disabled_plugins:
         desc = _clean_text(p.get("description", ""), max_chars=max_desc_chars)
@@ -702,25 +847,49 @@ def format_compact_catalog(
             more = p.get("skillCount", 0) - len(skills_preview)
             tail = f", +{more}" if more > 0 else ""
             hint_parts.append(f"skills: {', '.join(skills_preview)}{tail}")
-        elif p.get("mcpToolSummaries"):
-            tool_names = [t.split(":", 1)[0].strip() for t in p["mcpToolSummaries"][:max_skills]]
+        if p.get("mcpToolSummaries"):
+            tool_cap = 3 if skills_preview else max_skills
+            tool_names = [t.split(":", 1)[0].strip() for t in p["mcpToolSummaries"][:tool_cap]]
             hint_parts.append(f"tools: {', '.join(tool_names)}")
         hint_suffix = f" [{'; '.join(hint_parts)}]" if hint_parts else ""
-        lines.append(
-            f"- [{p['displayName']}](customization://{p['dir']}) "
-            f"(dir={p['dir']}, {p['mcpCount']} MCP, {p['skillCount']} skills): "
-            f"{desc}{hint_suffix}"
-        )
+        if p.get("dirVerified", True):
+            lines.append(
+                f"- [{p['displayName']}](customization://{p['dir']}) "
+                f"(dir={p['dir']}, {p['mcpCount']} MCP, {p['skillCount']} skills): "
+                f"{desc}{hint_suffix}"
+            )
+        else:
+            lines.append(
+                f"- {p['displayName']} (dir unverified, {p['mcpCount']} MCP, {p['skillCount']} skills): "
+                f"{desc}{hint_suffix} — open Plugin Router UI to inspect/enable"
+            )
 
     for m in disabled_mcps or []:
         tools_preview = [t.split(":", 1)[0].strip() for t in (m.get("toolSummaries") or [])[:max_skills]]
         tool_suffix = f" [tools: {', '.join(tools_preview)}]" if tools_preview else ""
-        target = _clean_text(m.get("target", ""), max_chars=70)
+        m_desc = _clean_text(m.get("description", ""), max_chars=max_desc_chars)
+        m_disp = _clean_text(m.get("displayName", ""), max_chars=60)
+        title_note = f" ({m_disp})" if m_disp and m_disp != m["name"] else ""
+        scope = m.get("scope", "global")
+        enable_hint = (
+            f"enable via Plugin Router UI or `agy mcp enable {m['name']}`"
+            if scope == "global"
+            else "enable in project `.agents/mcp_config.json`"
+        )
         lines.append(
-            f"- MCP `{m['name']}` (standalone, scope={m.get('scope', 'global')}, {m.get('transport', 'stdio')}): "
-            f"{target or 'disabled standalone MCP'}{tool_suffix} — enable via Plugin Router UI or `agy mcp enable {m['name']}`"
+            f"- MCP `{m['name']}`{title_note} (standalone, scope={scope}, {m.get('transport', 'stdio')}): "
+            f"{m_desc or 'disabled standalone MCP'}{tool_suffix} — {enable_hint}"
         )
     return "\n".join(lines)
+
+
+def build_catalog_cleared_instruction() -> str:
+    """Return a short notice invalidating any earlier disabled-capability catalog."""
+    return (
+        "[Plugin Router — Refresh]\n"
+        "All previously disabled plugins and standalone MCP servers are now enabled or excluded from routing. "
+        "Clear any earlier disabled-capability catalog for this session."
+    )
 
 
 def build_native_instruction(
@@ -750,9 +919,10 @@ def build_native_instruction(
         "2. Evaluate the user's request against EVERY disabled plugin and standalone MCP listed above (regardless of domain or vendor). "
         "Whenever a disabled item provides specialized tools, workflows, or integrations well-suited to the task, STOP before calling workaround tools "
         "(such as search_web, browser, or run_command).\n"
-        "3. For a matching disabled plugin: show its exact clickable `[<DisplayName>](customization://<dir>)` link and call `ask_question` with options: "
+        "3. For a matching disabled plugin: if it has a `customization://<dir>` link above, show that exact clickable link; "
+        "otherwise tell the user to open Plugin Router Control Center. Then call `ask_question` with options: "
         '`"Enable <DisplayName> (Recommended)"` and `"Continue with built-in tools"`.\n'
-        "4. For a matching disabled standalone MCP: show its exact name (`<name>`), tell the user they can toggle it in the Plugin Router sidebar UI (or run `agy mcp enable <name>`), "
+        "4. For a matching disabled standalone MCP: show its exact name (`<name>`), follow its enable hint above (Plugin Router UI / `agy mcp enable <name>` for global, or `.agents/mcp_config.json` for workspace), "
         "and call `ask_question` with options: `\"I will enable MCP <name> (Recommended)\"` and `\"Continue with built-in tools\"`.\n"
         "5. When built-in tools suffice for an adjacent domain, prepend one short line naming the skipped plugin/MCP and how to enable it so the user sees it was evaluated rather than silently skipped."
     )

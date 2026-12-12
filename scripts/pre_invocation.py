@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -13,8 +14,10 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from lib.classifier import classify_intent
 from lib.config import load_effective_config, resolve_runtime_mode
-from lib.inventory import build_native_instruction, discover_routable_targets
+from lib.inventory import build_catalog_cleared_instruction, build_native_instruction, discover_routable_targets
 from lib.state import get_conv_state, get_state_path, locked_state
+
+HOOK_BUDGET_SEC = 5.2
 
 
 def _snapshot_plugins(disabled_plugins: list[dict]) -> list[dict]:
@@ -49,17 +52,29 @@ def _build_classifier_step(matches: list[dict], render_markdown: bool) -> dict:
         reason = item.get("reason") or "Capability match"
         if item.get("kind") == "mcp":
             m_name = str(item.get("name") or item.get("displayName") or "")
-            lines.append(
-                f"- Standalone MCP `{m_name}` (confidence={conf:.2f}): {reason} "
-                f"— enable in Plugin Router sidebar UI or `agy mcp enable {m_name}`"
-            )
-            md_links.append(f"独立 MCP `{m_name}`（请在 Plugin Router 面板或 CLI 开启）— {reason}")
+            scope = item.get("scope", "global")
+            if scope == "workspace":
+                lines.append(
+                    f"- Standalone MCP `{m_name}` (workspace, confidence={conf:.2f}): {reason} "
+                    "— enable in project `.agents/mcp_config.json`"
+                )
+                md_links.append(f"独立 MCP `{m_name}`（请在项目 `.agents/mcp_config.json` 开启）— {reason}")
+            else:
+                lines.append(
+                    f"- Standalone MCP `{m_name}` (confidence={conf:.2f}): {reason} "
+                    f"— enable in Plugin Router sidebar UI or `agy mcp enable {m_name}`"
+                )
+                md_links.append(f"独立 MCP `{m_name}`（请在 Plugin Router 面板或 CLI 开启）— {reason}")
         else:
             p_dir = str(item.get("dir") or "")
             display = str(item.get("displayName") or p_dir)
-            link = f"[{display}](customization://{p_dir})"
-            lines.append(f"- {link} (confidence={conf:.2f}): {reason}")
-            md_links.append(f"{link} — {reason}")
+            if item.get("dirVerified", True):
+                link = f"[{display}](customization://{p_dir})"
+                lines.append(f"- {link} (confidence={conf:.2f}): {reason}")
+                md_links.append(f"{link} — {reason}")
+            else:
+                lines.append(f"- Plugin {display} (confidence={conf:.2f}): {reason} — open Plugin Router UI to inspect/enable")
+                md_links.append(f"插件 {display}（请在 Plugin Router 面板开启）— {reason}")
 
     lines.append(
         "\nAction required BEFORE calling workaround tools (such as search_web, browser, or run_command): "
@@ -75,7 +90,8 @@ def _build_classifier_step(matches: list[dict], render_markdown: bool) -> dict:
 
 
 def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, dict]:
-    """Execute PreInvocation routing and return (hook_output, debug_meta)."""
+    """Execute PreInvocation routing without holding state file lock over network I/O."""
+    hook_started = time.monotonic()
     cfg = cfg or load_effective_config()
     invocation_num = _safe_int(payload.get("invocationNum", 0), 0)
     if invocation_num != 0:
@@ -94,11 +110,19 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
     conv_id = str(payload.get("conversationId") or "default")
     initial_steps = _safe_int(payload.get("initialNumSteps", 0), 0)
     state_path = get_state_path(payload)
+    refresh_interval = max(1, _safe_int(native_cfg.get("refreshIntervalSteps", 20), 20))
 
     with locked_state(state_path) as state:
         conv = get_conv_state(state, conv_id)
+        already_injected = bool(conv.get("initialCatalogInjected", False))
+        last_refresh = _safe_int(conv.get("lastRefreshStep", 0), 0)
+        last_observed = _safe_int(conv.get("lastObservedStep", last_refresh), last_refresh)
+        last_digest = str(conv.get("lastCatalogDigest") or "")
+        last_eff_mode = str(conv.get("lastEffectiveMode") or "")
+
         conv["disabledSnapshot"] = _snapshot_plugins(disabled_plugins)
         conv["disabledMcpSnapshot"] = _snapshot_mcps(disabled_mcps)
+        conv["lastObservedStep"] = initial_steps
         conv["activeTurn"] = {
             "turnStartStep": initial_steps,
             "mode": mode,
@@ -113,21 +137,27 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
             conv["initialCatalogInjected"] = False
             conv["lastCatalogDigest"] = ""
             conv["lastEffectiveMode"] = mode
+            if already_injected:
+                return (
+                    {"injectSteps": [{"systemMessage": {"systemMessage": build_catalog_cleared_instruction()}}]},
+                    {
+                        "mode": mode,
+                        "provider": provider,
+                        "action": "clear_catalog",
+                        "disabledCount": 0,
+                        "disabledMcpCount": 0,
+                    },
+                )
             return ({}, {"mode": mode, "provider": provider, "disabledCount": 0, "disabledMcpCount": 0})
 
-        refresh_interval = max(1, _safe_int(native_cfg.get("refreshIntervalSteps", 20), 20))
-        already_injected = bool(conv.get("initialCatalogInjected", False))
-        last_refresh = _safe_int(conv.get("lastRefreshStep", 0), 0)
-        last_digest = str(conv.get("lastCatalogDigest") or "")
-        last_eff_mode = str(conv.get("lastEffectiveMode") or "")
-
         digest_changed = catalog_digest != last_digest
-        step_rolled_back = initial_steps < last_refresh
+        step_rolled_back = (initial_steps < last_refresh) or (initial_steps < last_observed)
         interval_due = (initial_steps - last_refresh) >= refresh_interval
+        mode_switched_to_native = last_eff_mode != "native"
 
         if mode == "native":
             conv["lastEffectiveMode"] = "native"
-            if not already_injected or digest_changed or step_rolled_back or interval_due:
+            if not already_injected or digest_changed or step_rolled_back or interval_due or mode_switched_to_native:
                 is_refresh = already_injected
                 conv["initialCatalogInjected"] = True
                 conv["lastRefreshStep"] = initial_steps
@@ -161,11 +191,23 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
                 },
             )
 
-        # Mode B: Classifier
-        user_input = str(payload.get("lastUserInput") or "")
-        res = classify_intent(user_input, disabled_plugins, cfg, disabled_mcps=disabled_mcps)
+    # Mode B: Execute external/local network request OUTSIDE the state file lock
+    elapsed = time.monotonic() - hook_started
+    remaining_budget = max(0.3, HOOK_BUDGET_SEC - elapsed - 0.5)
+    user_input = str(payload.get("lastUserInput") or "")
+    res = classify_intent(
+        user_input,
+        disabled_plugins,
+        cfg,
+        disabled_mcps=disabled_mcps,
+        timeout_override=remaining_budget,
+    )
+
+    with locked_state(state_path) as state:
+        conv = get_conv_state(state, conv_id)
+        active_turn = conv.setdefault("activeTurn", {})
         if res.get("ok") and res.get("matched"):
-            conv["activeTurn"]["matched"] = res["matched"]
+            active_turn["matched"] = res["matched"]
             conv["lastEffectiveMode"] = "classifier"
             step = _build_classifier_step(
                 res["matched"],
@@ -184,16 +226,15 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
                 },
             )
 
-        # Decoupled fallback to Native when classifier errors out
         if not res.get("ok") and bool(classifier_cfg.get("fallbackToNativeOnError", True)):
-            conv["activeTurn"]["effectiveTurnMode"] = "native"
-            conv["activeTurn"]["fallbackReason"] = str(res.get("errorType") or "error")
+            active_turn["effectiveTurnMode"] = "native"
+            active_turn["fallbackReason"] = str(res.get("errorType") or "error")
             need_catalog = (
                 (not already_injected)
                 or digest_changed
                 or step_rolled_back
                 or interval_due
-                or (last_eff_mode != "native")
+                or mode_switched_to_native
             )
             conv["lastEffectiveMode"] = "native"
             if need_catalog:

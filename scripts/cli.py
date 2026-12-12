@@ -14,6 +14,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
+from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
 from lib.config import (
     DEFAULT_CONFIG,
     get_active_env_overrides,
@@ -24,7 +25,8 @@ from lib.config import (
     update_persisted_config,
 )
 from lib.controls import resolve_workspace_paths
-from lib.inventory import discover_plugins, discover_routable_targets, discover_standalone_mcps
+from lib.inventory import discover_plugins, discover_standalone_mcps
+from lib.updater import apply_update, check_for_updates
 from scripts.pre_invocation import run_pre_invocation
 
 
@@ -41,6 +43,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     cfg = load_effective_config()
     eff_mode, eff_provider = resolve_runtime_mode(cfg)
     ws_paths = resolve_workspace_paths([args.workspace] if args.workspace else None)
+    exclude_dirs = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
+    exclude_mcps = set(cfg.get("excludeMcps") or [])
 
     inv_all = discover_plugins(
         workspace_paths=ws_paths,
@@ -48,12 +52,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         exclude_dirs=[],
         include_self=True,
     )
-    routable = discover_routable_targets(workspace_paths=ws_paths, cfg=cfg)
     standalone_all = discover_standalone_mcps(workspace_paths=ws_paths)
+    routable_plugins = [p["dir"] for p in inv_all["disabled"] if p["dir"] not in exclude_dirs]
+    routable_mcps = [m["name"] for m in standalone_all if m.get("disabled") and m["name"] not in exclude_mcps]
     env_overrides = get_active_env_overrides()
     classifier = cfg["classifier"]
+    upd_cfg = cfg.get("update", {}) if isinstance(cfg.get("update"), dict) else {}
 
     out = {
+        "pluginVersion": PLUGIN_VERSION,
         "persistedMode": persisted["mode"],
         "effectiveMode": eff_mode,
         "effectiveProvider": eff_provider,
@@ -63,20 +70,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         "ollamaUrl": classifier.get("ollamaUrl") or "(not set)",
         "userMarkdown": classifier.get("renderUserMarkdown"),
         "guardEnabled": cfg["guard"].get("enabled", True),
+        "updateRepo": upd_cfg.get("repo") or DEFAULT_UPDATE_REPO,
+        "updateChannel": upd_cfg.get("channel") or "auto",
         "configPath": str(get_config_path()),
         "workspacePaths": ws_paths,
         "discoverySource": inv_all["source"],
         "pluginsTotal": len(inv_all["all"]),
         "pluginsEnabled": len(inv_all["enabled"]),
         "pluginsDisabled": len(inv_all["disabled"]),
-        "routableDisabledPlugins": [p["dir"] for p in routable["disabledPlugins"]],
+        "routableDisabledPlugins": routable_plugins,
         "standaloneMcpsTotal": len(standalone_all),
-        "routableDisabledMcps": [m["name"] for m in routable["disabledMcps"]],
+        "routableDisabledMcps": routable_mcps,
     }
     if args.json:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 
+    print(f"Plugin version  : {out['pluginVersion']}")
     print(f"Persisted mode  : {out['persistedMode']}")
     print(f"Effective mode  : {out['effectiveMode']} (provider: {out['effectiveProvider']})")
     if env_overrides:
@@ -86,6 +96,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Ollama URL      : {out['ollamaUrl']}")
     print(f"User markdown   : {out['userMarkdown']}")
     print(f"PreToolUse guard: {out['guardEnabled']}")
+    print(f"Update source   : {out['updateRepo']} ({out['updateChannel']})")
     print(f"Config file     : {out['configPath']}")
     print(f"Discovery source: {out['discoverySource']}")
     print(f"Plugins         : {out['pluginsEnabled']} ON / {out['pluginsDisabled']} OFF (total {out['pluginsTotal']})")
@@ -123,7 +134,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for p in inv["all"]:
         status = "OFF" if p["disabled"] else "ON"
         routed = "No" if p["dir"] in exclude_dirs else "Yes"
-        link = f"[{p['displayName']}](customization://{p['dir']})"
+        link = f"[{p['displayName']}](customization://{p['dir']})" if p.get("dirVerified", True) else "(dir unverified)"
         print(f"| {p['displayName']} | `{p['dir']}` | {status} | {routed} | {p['mcpCount']} | {p['skillCount']} | {link} |")
 
     if standalone_mcps:
@@ -209,6 +220,43 @@ def cmd_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    cfg = load_effective_config()
+    upd_cfg = cfg.get("update", {}) if isinstance(cfg.get("update"), dict) else {}
+    repo = str(upd_cfg.get("repo") or DEFAULT_UPDATE_REPO)
+    channel = args.channel or str(upd_cfg.get("channel") or "auto")
+    if args.check:
+        res = check_for_updates(
+            repo=repo,
+            channel=channel,
+            force=args.force,
+            plugin_root=PLUGIN_ROOT,
+        )
+    else:
+        res = apply_update(
+            repo=repo,
+            channel=channel,
+            force_reinstall=args.force,
+            plugin_root=PLUGIN_ROOT,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif not res.get("ok"):
+        print(f"Update error: {res.get('error')}")
+    elif args.check:
+        if res.get("updateAvailable"):
+            print(f"Update available: v{res['currentVersion']} -> v{res['latestVersion']} ({res.get('channel')})")
+            print(f"URL: {res.get('htmlUrl')}")
+        else:
+            print(f"Up to date: v{res['currentVersion']} (latest v{res.get('latestVersion')}, source={res.get('channel')})")
+    elif res.get("updated"):
+        print(f"Updated v{res['previousVersion']} -> v{res['newVersion']} at {res['targetDir']}")
+        print(res.get("restartHint", ""))
+    else:
+        print(f"Already up to date: v{res.get('currentVersion')}")
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agy-plugin-router", description="Plugin Router management CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -246,6 +294,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--refresh-steps", type=int)
     p_cfg.add_argument("--reset", action="store_true", help="Reset config to defaults")
     p_cfg.set_defaults(func=cmd_configure)
+
+    p_upd = sub.add_parser("update", help="Check or apply Plugin Router updates from GitHub")
+    p_upd.add_argument("--check", action="store_true", help="Only check for newer versions without installing")
+    p_upd.add_argument("--force", action="store_true", help="Bypass cache (--check) or force reinstall")
+    p_upd.add_argument("--channel", choices=["auto", "release", "main"], default="", help="Override update channel")
+    p_upd.add_argument("--json", action="store_true", help="Output JSON")
+    p_upd.set_defaults(func=cmd_update)
 
     return parser
 

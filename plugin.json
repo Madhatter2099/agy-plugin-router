@@ -1,7 +1,7 @@
 {
   "name": "agy-plugin-router",
   "displayName": "Plugin Router",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Automatic on-demand router and sidebar Control Center for Antigravity plugins, MCP servers, and skills: toggles plugins and standalone MCPs, prompts with clickable links, and supports zero-config Native mode or Classifier mode.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -9,6 +9,7 @@ type StatusFilter = "all" | "on" | "off";
 
 interface PluginItem {
   dir: string;
+  dirVerified?: boolean;
   name: string;
   displayName: string;
   description: string;
@@ -28,6 +29,8 @@ interface PluginItem {
 interface StandaloneMcpItem {
   id?: string;
   name: string;
+  displayName?: string;
+  description?: string;
   scope: string;
   transport: string;
   target: string;
@@ -35,6 +38,9 @@ interface StandaloneMcpItem {
   configPath: string;
   shadowsGlobal?: boolean;
   canToggle: boolean;
+  toggleBlockedReason?: string;
+  discoverySource?: string;
+  routedByHooks?: boolean;
   routed: boolean;
   toolCount?: number;
   toolSummaries?: string[];
@@ -69,13 +75,39 @@ interface StandaloneSkillItem {
   canToggle: boolean;
 }
 
+interface UpdateCheckInfo {
+  ok: boolean;
+  repo: string;
+  channel: string;
+  currentVersion: string;
+  latestVersion: string;
+  tagName?: string;
+  updateAvailable: boolean;
+  status: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  htmlUrl?: string;
+  checkedAt?: string;
+  fromCache?: boolean;
+  isGitCheckout?: boolean;
+  canApply?: boolean;
+  applyBlockedReason?: string;
+  error?: string;
+}
+
 interface Snapshot {
   updatedAt: string;
+  pluginVersion?: string;
   discoverySource: string;
   workspacePaths?: string[];
   agyAvailable: boolean;
   notice?: string;
   noticeLevel?: "info" | "success" | "warning" | "error";
+  update?: {
+    repo: string;
+    channel: "auto" | "release" | "main";
+    autoCheckOnOpen: boolean;
+  };
   summary: {
     pluginsTotal: number;
     pluginsOn: number;
@@ -136,22 +168,33 @@ interface FormDraft {
   renderUserMarkdown: boolean;
   guardEnabled: boolean;
   includeBuiltin: boolean;
+  updateChannel: "auto" | "release" | "main";
+  updateAutoCheck: boolean;
 }
 
-const app = new App({ name: "Plugin Router", version: "0.2.1" }, {});
+type DirtyResetSpec = "all" | Partial<Record<keyof FormDraft, number>> | null;
+
+const app = new App({ name: "Plugin Router", version: "0.2.2" }, {});
 
 const state = {
   snapshot: null as Snapshot | null,
   pendingSnapshot: null as Snapshot | null,
+  workspacePaths: null as string[] | null,
   bootError: "" as string,
   activeTab: "plugins" as TabId,
   search: "",
   statusFilter: "all" as StatusFilter,
   busyKey: null as string | null,
+  updateBusy: false,
+  updateCheckTriggered: false,
+  updateBannerDismissed: false,
+  updateInfo: null as UpdateCheckInfo | null,
+  lastUpdateHint: "" as string,
   toastText: "" as string,
   toastLevel: "info" as "info" | "success" | "warning" | "error",
   form: null as FormDraft | null,
   dirtyFields: new Set<keyof FormDraft>(),
+  fieldRevisions: {} as Partial<Record<keyof FormDraft, number>>,
   testPrompt: "帮我排查当前页面上的 Console 报错和 LCP 性能",
   testMode: "auto" as "auto" | "native" | "classifier",
   testOutput: null as Record<string, unknown> | null,
@@ -173,6 +216,13 @@ function isTypingInForm(): boolean {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 
+function withWorkspace(args: Record<string, unknown>): Record<string, unknown> {
+  if (args.workspace_paths === undefined && state.workspacePaths && state.workspacePaths.length > 0) {
+    return { ...args, workspace_paths: state.workspacePaths };
+  }
+  return args;
+}
+
 function buildFormDefaults(snap: Snapshot): FormDraft {
   return {
     mode: snap.config.mode,
@@ -188,15 +238,25 @@ function buildFormDefaults(snap: Snapshot): FormDraft {
     renderUserMarkdown: snap.config.classifier.renderUserMarkdown !== false,
     guardEnabled: snap.config.guard.enabled !== false,
     includeBuiltin: Boolean(snap.config.native.includeBuiltin),
+    updateChannel: snap.update?.channel || "auto",
+    updateAutoCheck: snap.update?.autoCheckOnOpen !== false,
   };
 }
 
-function syncFormFromSnapshot(snap: Snapshot, clearAllDirty = false): void {
+function syncFormFromSnapshot(snap: Snapshot, dirtyReset: DirtyResetSpec = null): void {
   const fresh = buildFormDefaults(snap);
-  if (clearAllDirty || !state.form) {
+  if (dirtyReset === "all" || !state.form) {
     state.form = fresh;
     state.dirtyFields.clear();
     return;
+  }
+  if (dirtyReset && typeof dirtyReset === "object") {
+    for (const [k, rev] of Object.entries(dirtyReset)) {
+      const key = k as keyof FormDraft;
+      if ((state.fieldRevisions[key] || 0) === rev) {
+        state.dirtyFields.delete(key);
+      }
+    }
   }
   const merged: FormDraft = { ...fresh };
   for (const key of state.dirtyFields) {
@@ -205,19 +265,27 @@ function syncFormFromSnapshot(snap: Snapshot, clearAllDirty = false): void {
   state.form = merged;
 }
 
-function applySnapshot(raw: unknown, clearAllDirty = false): void {
+function applySnapshot(raw: unknown, dirtyReset: DirtyResetSpec = null): void {
   if (!raw || typeof raw !== "object") return;
   const snap = raw as Snapshot;
   if (!Array.isArray(snap.plugins)) return;
   state.bootError = "";
   state.snapshot = snap;
+  if (Array.isArray(snap.workspacePaths)) {
+    state.workspacePaths = [...snap.workspacePaths];
+  }
   state.pendingSnapshot = null;
   if (snap.notice) {
     state.toastText = snap.notice;
     state.toastLevel = snap.noticeLevel || "info";
   }
-  syncFormFromSnapshot(snap, clearAllDirty);
+  syncFormFromSnapshot(snap, dirtyReset);
   render();
+
+  if (!state.updateCheckTriggered && snap.update?.autoCheckOnOpen !== false) {
+    state.updateCheckTriggered = true;
+    void checkUpdate(false, true);
+  }
 }
 
 function showToast(text: string, level: "info" | "success" | "warning" | "error" = "info"): void {
@@ -226,16 +294,21 @@ function showToast(text: string, level: "info" | "success" | "warning" | "error"
   render();
 }
 
-async function callTool(name: string, args: Record<string, unknown>, busyKey: string, clearDirtyOnSuccess = false): Promise<void> {
+async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  busyKey: string,
+  dirtyReset: DirtyResetSpec = null
+): Promise<void> {
   if (state.busyKey) return;
   state.busyKey = busyKey;
   render();
   try {
-    const res = await app.callServerTool({ name, arguments: args });
+    const res = await app.callServerTool({ name, arguments: withWorkspace(args) });
     if (res?.structuredContent) {
       const sc = res.structuredContent as Record<string, unknown>;
       if (sc.plugins) {
-        applySnapshot(sc, clearDirtyOnSuccess);
+        applySnapshot(sc, dirtyReset);
       } else if (sc.error) {
         showToast(String(sc.error), "error");
       } else {
@@ -255,6 +328,75 @@ async function callTool(name: string, args: Record<string, unknown>, busyKey: st
     }
   } finally {
     state.busyKey = null;
+    render();
+  }
+}
+
+async function checkUpdate(force: boolean, silent: boolean): Promise<void> {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  if (!silent) render();
+  try {
+    const res = await app.callServerTool({
+      name: "router_check_update",
+      arguments: withWorkspace({ force }),
+    });
+    const sc = (res?.structuredContent || {}) as UpdateCheckInfo;
+    if (sc && typeof sc === "object" && "ok" in sc) {
+      state.updateInfo = sc;
+      if (sc.updateAvailable) {
+        state.updateBannerDismissed = false;
+      }
+      if (!silent) {
+        if (!sc.ok) {
+          showToast(sc.error || "检查更新失败", "warning");
+        } else if (sc.updateAvailable) {
+          showToast(`发现新版本 v${sc.latestVersion}（当前 v${sc.currentVersion}）`, "info");
+        } else {
+          showToast(`当前已是最新版本 v${sc.currentVersion}`, "success");
+        }
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`检查更新失败：${msg}`, "warning");
+    }
+  } finally {
+    state.updateBusy = false;
+    render();
+  }
+}
+
+async function applyCloudUpdate(): Promise<void> {
+  if (state.busyKey || state.updateBusy) return;
+  state.busyKey = "apply-update";
+  state.updateBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "router_apply_update",
+      arguments: withWorkspace({}),
+    });
+    const sc = (res?.structuredContent || {}) as Record<string, unknown>;
+    if (sc.check && typeof sc.check === "object") {
+      state.updateInfo = sc.check as UpdateCheckInfo;
+    }
+    if (sc.ok && sc.updated) {
+      state.lastUpdateHint = String(sc.restartHint || "已更新至最新版本，请重开控制中心面板以加载新版界面。");
+      state.updateBannerDismissed = false;
+      showToast(`已成功更新到 v${String(sc.newVersion || "")}`, "success");
+    } else if (sc.ok && sc.alreadyUpToDate) {
+      showToast(`当前已是最新版本 v${String(sc.currentVersion || "")}`, "success");
+    } else {
+      showToast(String(sc.error || "更新失败，已保持当前版本"), "error");
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`应用更新失败：${msg}`, "error");
+  } finally {
+    state.busyKey = null;
+    state.updateBusy = false;
     render();
   }
 }
@@ -298,11 +440,14 @@ function renderPluginsTab(snap: Snapshot): string {
     .map((p) => {
       const busyPlugin = state.busyKey === `plugin:${p.dir}`;
       const busyRoute = state.busyKey === `route:${p.dir}`;
+      const dirVerified = p.dirVerified !== false;
       const lockReason = p.isSelf
         ? "Plugin Router 自身不可在面板内关闭"
         : p.isBuiltin
           ? "内置插件请在 Customizations 页面管理"
-          : "";
+          : !dirVerified
+            ? "未验证真实目录名，暂不可通过 CLI 切换"
+            : "";
       return `
         <div class="item-card">
           <div class="item-head">
@@ -313,6 +458,7 @@ function renderPluginsTab(snap: Snapshot): string {
                 <span class="badge ${p.enabled ? "on" : "off"}">${p.enabled ? "已开启" : "已关闭"}</span>
                 ${p.isSelf ? `<span class="badge accent">本插件</span>` : ""}
                 ${p.isBuiltin ? `<span class="badge warn">内置</span>` : ""}
+                ${!dirVerified ? `<span class="badge warn">未验证目录</span>` : ""}
               </div>
               <div class="item-desc">${esc(p.description || "无简介")}</div>
             </div>
@@ -356,6 +502,7 @@ function renderPluginsTab(snap: Snapshot): string {
                 data-action="copy-text"
                 data-text="${esc(p.customizationLink)}"
                 data-label="直达链接"
+                ${!p.customizationLink ? "disabled title=\"未验证真实目录名，暂无直达链接\"" : ""}
               >复制直达链接</button>
             </div>
           </div>
@@ -368,7 +515,7 @@ function renderPluginsTab(snap: Snapshot): string {
 function renderMcpsTab(snap: Snapshot): string {
   const standalone = snap.standaloneMcps.filter((m) =>
     matchesSearchAndStatus(
-      [m.name, m.target, m.scope, m.transport, ...(m.toolSummaries || [])],
+      [m.name, m.displayName || "", m.description || "", m.target, m.scope, m.transport, ...(m.toolSummaries || [])],
       !m.disabled
     )
   );
@@ -378,13 +525,19 @@ function renderMcpsTab(snap: Snapshot): string {
 
   const standaloneHtml = `
     <div class="section-head">
-      <span class="section-title">独立 MCP 服务（可直接在面板开关并参与按需路由，${standalone.length} 项）</span>
+      <span class="section-title">独立 MCP 服务（全局条目可在面板切换；项目条目只读展示，${standalone.length} 项）</span>
     </div>
     ${
       standalone.length
         ? `<div class="list">${standalone
             .map((m) => {
               const enabled = !m.disabled;
+              const isFallback = m.discoverySource === "cli_fallback";
+              const toggleHint = !m.canToggle
+                ? m.toggleBlockedReason || "当前作用域暂不支持 CLI 切换"
+                : enabled
+                  ? "停用此独立 MCP"
+                  : "启用此独立 MCP";
               return `
                 <div class="item-card">
                   <div class="item-head">
@@ -395,8 +548,10 @@ function renderMcpsTab(snap: Snapshot): string {
                         <span class="badge">${esc(m.scope)}</span>
                         <span class="badge">${esc(m.transport)}</span>
                         ${m.shadowsGlobal ? `<span class="badge warn">工作区覆盖全局</span>` : ""}
+                        ${isFallback ? `<span class="badge warn">CLI 兜底（未参与 Hook 路由）</span>` : ""}
                         ${m.toolCount ? `<span class="badge">工具 ${m.toolCount}</span>` : ""}
                       </div>
+                      ${m.description ? `<div class="item-desc">${esc(m.description)}</div>` : ""}
                       <div class="item-desc mono">${esc(m.target || m.configPath)}</div>
                     </div>
                     <div class="controls">
@@ -407,7 +562,7 @@ function renderMcpsTab(snap: Snapshot): string {
                         data-name="${esc(m.name)}"
                         data-next="${enabled ? "false" : "true"}"
                         ${!m.canToggle || Boolean(state.busyKey) ? "disabled" : ""}
-                        title="${enabled ? "停用此独立 MCP" : "启用此独立 MCP"}"
+                        title="${esc(toggleHint)}"
                       ><span class="switch-knob"></span></button>
                     </div>
                   </div>
@@ -574,11 +729,11 @@ function renderSettingsTab(snap: Snapshot): string {
     ${envNotice}
     <div class="item-card">
       <div class="item-title-row">
-        <span class="item-title">路由模式与后端配置</span>
+        <span class="item-title">路由模式、更新通道与后端配置</span>
         <span class="badge accent">当前生效：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)})</span>
-        ${state.dirtyFields.size ? `<span class="badge warn">未保存修改 ${state.dirtyFields.size} 项</span>` : ""}
+        <span id="dirty-badge" class="badge warn" style="${state.dirtyFields.size ? "" : "display:none"}">未保存修改 ${state.dirtyFields.size} 项</span>
       </div>
-      <div class="item-desc mono">配置文件：${esc(snap.config.configPath)}</div>
+      <div class="item-desc mono">配置文件：${esc(snap.config.configPath)} · 更新源：${esc(snap.update?.repo || "Ni0kk-BOT2099/agy-plugin-router")}</div>
 
       <div class="form-grid">
         <div class="field">
@@ -627,12 +782,21 @@ function renderSettingsTab(snap: Snapshot): string {
 
         <div class="field">
           <label for="cfg-threshold">模式 B 置信度阈值（${f.confidenceThreshold.toFixed(2)}）</label>
-          <input id="cfg-threshold" type="range" min="0.0" max="1.0" step="0.05" value="${f.confidenceThreshold}" />
+          <input id="cfg-threshold" type="range" min="0.0" max="1.0" step="0.01" value="${f.confidenceThreshold}" />
         </div>
 
         <div class="field">
           <label for="cfg-refresh">模式 A 刷新间隔步数</label>
           <input id="cfg-refresh" type="number" min="1" max="200" value="${f.refreshIntervalSteps}" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-update-channel">GitHub 云端更新通道</label>
+          <select id="cfg-update-channel">
+            <option value="auto" ${f.updateChannel === "auto" ? "selected" : ""}>auto（优先 Release，无 Release 时检查 main）</option>
+            <option value="release" ${f.updateChannel === "release" ? "selected" : ""}>release（仅检查正式 Release）</option>
+            <option value="main" ${f.updateChannel === "main" ? "selected" : ""}>main（直接跟踪 main 分支）</option>
+          </select>
         </div>
       </div>
 
@@ -648,6 +812,10 @@ function renderSettingsTab(snap: Snapshot): string {
         <label class="inline-check">
           <input id="cfg-builtin" type="checkbox" ${f.includeBuiltin ? "checked" : ""} />
           <span>列表包含 Antigravity 内置插件</span>
+        </label>
+        <label class="inline-check">
+          <input id="cfg-update-autocheck" type="checkbox" ${f.updateAutoCheck ? "checked" : ""} />
+          <span>打开面板时自动检查 GitHub 更新（6 小时缓存）</span>
         </label>
         ${
           snap.config.classifier.apiKeySet
@@ -692,6 +860,48 @@ function renderSettingsTab(snap: Snapshot): string {
   `;
 }
 
+function renderUpdateBanner(): string {
+  if (state.updateBannerDismissed) return "";
+  if (state.lastUpdateHint) {
+    return `
+      <div class="update-banner">
+        <div class="update-banner-head">
+          <div class="item-title-row">
+            <span class="badge on">云端更新已应用</span>
+            <span>${esc(state.lastUpdateHint)}</span>
+          </div>
+          <button type="button" class="btn sm" data-action="dismiss-update-banner">知道了</button>
+        </div>
+      </div>
+    `;
+  }
+  const u = state.updateInfo;
+  if (!u || !u.ok || !u.updateAvailable) return "";
+  const blocked = u.canApply === false;
+  return `
+    <div class="update-banner">
+      <div class="update-banner-head">
+        <div class="item-title-row">
+          <span class="badge accent">发现新版本 v${esc(u.latestVersion)}</span>
+          <span>当前版本 v${esc(u.currentVersion)} · 来源：${esc(u.channel === "release" ? "GitHub Release" : "main 分支")}</span>
+        </div>
+        <div class="controls">
+          <button
+            type="button"
+            class="btn primary sm"
+            data-action="apply-update"
+            ${blocked || Boolean(state.busyKey) || state.updateBusy ? "disabled" : ""}
+            title="${esc(blocked ? u.applyBlockedReason || "当前安装形态不可一键覆盖" : "从 GitHub 安全下载、严格校验并替换当前插件")}"
+          >${state.busyKey === "apply-update" ? "更新中…" : "一键更新"}</button>
+          <button type="button" class="btn sm" data-action="dismiss-update-banner">忽略</button>
+        </div>
+      </div>
+      ${u.releaseNotes ? `<pre class="update-notes">${esc(u.releaseNotes)}</pre>` : ""}
+      ${u.htmlUrl ? `<div class="mono">发布地址：${esc(u.htmlUrl)}</div>` : ""}
+    </div>
+  `;
+}
+
 function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
@@ -712,6 +922,8 @@ function render(): void {
 
   const snap = state.snapshot;
   const s = snap.summary;
+  const currentVer = snap.pluginVersion || "0.2.2";
+  const u = state.updateInfo;
   const searchBarHtml =
     state.activeTab === "settings"
       ? ""
@@ -732,20 +944,45 @@ function render(): void {
   else if (state.activeTab === "skills") bodyHtml = renderSkillsTab(snap);
   else bodyHtml = renderSettingsTab(snap);
 
+  const updateBadge =
+    u && u.ok
+      ? u.updateAvailable
+        ? `<span class="badge accent">新版本 v${esc(u.latestVersion)}</span>`
+        : `<span class="badge on">已是最新</span>`
+      : "";
+
   root.innerHTML = `
     <div class="shell">
       <div class="topbar">
         <div class="brand">
           <span class="brand-icon">PR</span>
           <div>
-            <div class="brand-title">Plugin Router 控制中心</div>
+            <div class="brand-title">
+              Plugin Router 控制中心
+              <span class="version-pill">v${esc(currentVer)}</span>
+              ${updateBadge}
+            </div>
             <div class="brand-sub">模式：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)}) · 发现源：${esc(snap.discoverySource)}${snap.agyAvailable ? "" : " · 未检测到 agy CLI"}</div>
           </div>
         </div>
         <div class="top-actions">
-          <button type="button" class="btn" data-action="refresh" ${Boolean(state.busyKey) ? "disabled" : ""}>${state.busyKey ? "处理中…" : "刷新状态"}</button>
+          <button type="button" class="btn" data-action="check-update" ${state.updateBusy || Boolean(state.busyKey) ? "disabled" : ""}>${state.updateBusy ? "检查中…" : "检查更新"}</button>
+          ${
+            u && u.ok && u.updateAvailable
+              ? `<button
+                  type="button"
+                  class="btn primary"
+                  data-action="apply-update"
+                  ${u.canApply === false || Boolean(state.busyKey) || state.updateBusy ? "disabled" : ""}
+                  title="${esc(u.canApply === false ? u.applyBlockedReason || "当前安装形态不可一键覆盖" : "一键更新至 v" + u.latestVersion)}"
+                >${state.busyKey === "apply-update" ? "更新中…" : "一键更新"}</button>`
+              : ""
+          }
+          <button type="button" class="btn" data-action="refresh" ${Boolean(state.busyKey) ? "disabled" : ""}>${state.busyKey && state.busyKey !== "apply-update" ? "处理中…" : "刷新状态"}</button>
         </div>
       </div>
+
+      ${renderUpdateBanner()}
 
       ${
         state.toastText
@@ -795,10 +1032,23 @@ function render(): void {
   `;
 }
 
+function updateDirtyIndicatorDom(): void {
+  const badge = document.getElementById("dirty-badge");
+  if (!badge) return;
+  if (state.dirtyFields.size > 0) {
+    badge.style.display = "";
+    badge.textContent = `未保存修改 ${state.dirtyFields.size} 项`;
+  } else {
+    badge.style.display = "none";
+  }
+}
+
 function setFormField<K extends keyof FormDraft>(key: K, val: FormDraft[K]): void {
   if (!state.form) return;
   state.form[key] = val;
   state.dirtyFields.add(key);
+  state.fieldRevisions[key] = (state.fieldRevisions[key] || 0) + 1;
+  updateDirtyIndicatorDom();
 }
 
 document.addEventListener("input", (ev) => {
@@ -848,6 +1098,12 @@ document.addEventListener("change", (ev) => {
   if (target.id === "cfg-guard") setFormField("guardEnabled", (target as HTMLInputElement).checked);
   if (target.id === "cfg-builtin") setFormField("includeBuiltin", (target as HTMLInputElement).checked);
   if (target.id === "cfg-clear-key") setFormField("clearApiKey", (target as HTMLInputElement).checked);
+  if (target.id === "cfg-update-channel") {
+    setFormField("updateChannel", (target as HTMLSelectElement).value as FormDraft["updateChannel"]);
+  }
+  if (target.id === "cfg-update-autocheck") {
+    setFormField("updateAutoCheck", (target as HTMLInputElement).checked);
+  }
 });
 
 document.addEventListener("focusout", () => {
@@ -867,6 +1123,10 @@ document.addEventListener("click", (ev) => {
   if (action === "dismiss-toast") {
     state.toastText = "";
     render();
+  } else if (action === "dismiss-update-banner") {
+    state.updateBannerDismissed = true;
+    state.lastUpdateHint = "";
+    render();
   } else if (action === "retry-boot") {
     state.bootError = "";
     void boot();
@@ -878,6 +1138,10 @@ document.addEventListener("click", (ev) => {
     render();
   } else if (action === "refresh") {
     void callTool("router_get_snapshot", {}, "refresh");
+  } else if (action === "check-update") {
+    void checkUpdate(true, false);
+  } else if (action === "apply-update") {
+    void applyCloudUpdate();
   } else if (action === "toggle-plugin") {
     const dir = target.dataset.dir || "";
     const enabled = target.dataset.next === "true";
@@ -899,6 +1163,10 @@ document.addEventListener("click", (ev) => {
   } else if (action === "save-config" && state.form) {
     const f = state.form;
     const patch: Record<string, unknown> = {};
+    const submittedRevs: Partial<Record<keyof FormDraft, number>> = {};
+    for (const k of state.dirtyFields) {
+      submittedRevs[k] = state.fieldRevisions[k] || 0;
+    }
     if (state.dirtyFields.has("mode")) patch.mode = f.mode;
     if (state.dirtyFields.has("provider")) patch.provider = f.provider;
     if (state.dirtyFields.has("apiKey") && f.apiKey.trim()) patch.api_key = f.apiKey.trim();
@@ -912,9 +1180,11 @@ document.addEventListener("click", (ev) => {
     if (state.dirtyFields.has("renderUserMarkdown")) patch.render_user_markdown = f.renderUserMarkdown;
     if (state.dirtyFields.has("guardEnabled")) patch.guard_enabled = f.guardEnabled;
     if (state.dirtyFields.has("includeBuiltin")) patch.include_builtin = f.includeBuiltin;
-    void callTool("router_save_config", patch, "save-config", true);
+    if (state.dirtyFields.has("updateChannel")) patch.update_channel = f.updateChannel;
+    if (state.dirtyFields.has("updateAutoCheck")) patch.update_auto_check = f.updateAutoCheck;
+    void callTool("router_save_config", patch, "save-config", submittedRevs);
   } else if (action === "reset-config") {
-    void callTool("router_save_config", { reset: true }, "reset-config", true);
+    void callTool("router_save_config", { reset: true }, "reset-config", "all");
   } else if (action === "run-test") {
     void callTool(
       "router_test_prompt",

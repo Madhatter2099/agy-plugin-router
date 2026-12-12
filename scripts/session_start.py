@@ -55,6 +55,7 @@ def main() -> None:
             conv["disabledSnapshot"] = _snapshot_plugins(disabled_plugins)
             conv["disabledMcpSnapshot"] = _snapshot_mcps(disabled_mcps)
             conv["lastRefreshStep"] = 0
+            conv["lastObservedStep"] = 0
             conv["lastEffectiveMode"] = mode
             conv["activeTurn"] = {
                 "turnStartStep": 0,

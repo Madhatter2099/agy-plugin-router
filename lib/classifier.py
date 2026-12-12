@@ -118,17 +118,31 @@ def _build_user_prompt(
             entry["examples"] = p["suggestedPrompts"][:2]
         catalog_items.append(entry)
 
+    mcp_catalog_by_name: dict[str, dict[str, Any]] = {}
     for m in disabled_mcps or []:
-        entry = {
-            "id": f"mcp:{m['name']}",
-            "name": m["name"],
-            "kind": "mcp",
-            "scope": m.get("scope", "global"),
-            "target": str(m.get("target") or "")[:120],
-        }
-        if m.get("toolSummaries"):
-            entry["tools"] = m["toolSummaries"][:6]
-        catalog_items.append(entry)
+        m_name = m["name"]
+        existing = mcp_catalog_by_name.get(m_name)
+        if existing is None:
+            entry = {
+                "id": f"mcp:{m_name}",
+                "name": m_name,
+                "kind": "mcp",
+                "scope": m.get("scope", "global"),
+                "transport": m.get("transport", "stdio"),
+            }
+            if m.get("displayName") and m["displayName"] != m_name:
+                entry["displayName"] = str(m["displayName"])[:80]
+            if m.get("description"):
+                entry["description"] = str(m["description"])[:160]
+            if m.get("toolSummaries"):
+                entry["tools"] = list(m["toolSummaries"][:6])
+            mcp_catalog_by_name[m_name] = entry
+        else:
+            if m.get("description") and not existing.get("description"):
+                existing["description"] = str(m["description"])[:160]
+            if m.get("toolSummaries") and not existing.get("tools"):
+                existing["tools"] = list(m["toolSummaries"][:6])
+    catalog_items.extend(mcp_catalog_by_name.values())
 
     return (
         "DISABLED CAPABILITIES CATALOG:\n"
@@ -274,16 +288,63 @@ def _safe_float(raw: Any, default: float, min_val: float, max_val: float) -> flo
     return default
 
 
+def _resolve_match_target(
+    raw_id: str,
+    raw_dir: str,
+    raw_name: str,
+    raw_kind: str,
+    plugin_by_dir: dict[str, dict[str, Any]],
+    mcp_by_name: dict[str, dict[str, Any]],
+) -> tuple[str, str, str]:
+    """Resolve candidate match with strict prefixed ID -> explicit kind -> bare fallback."""
+    if raw_id.startswith("plugin:"):
+        p_dir = raw_id[7:].strip()
+        if p_dir in plugin_by_dir:
+            return ("plugin", p_dir, plugin_by_dir[p_dir]["displayName"])
+        return ("", "", "")
+    if raw_id.startswith("mcp:"):
+        m_name = raw_id[4:].strip()
+        if m_name in mcp_by_name:
+            return ("mcp", m_name, m_name)
+        return ("", "", "")
+
+    if raw_kind == "plugin":
+        cand = raw_dir or raw_id or raw_name
+        if cand in plugin_by_dir:
+            return ("plugin", cand, plugin_by_dir[cand]["displayName"])
+        return ("", "", "")
+    if raw_kind == "mcp":
+        cand = raw_name or raw_id or raw_dir
+        if cand in mcp_by_name:
+            return ("mcp", cand, cand)
+        return ("", "", "")
+
+    cand = raw_id or raw_dir or raw_name
+    if raw_dir and raw_dir in plugin_by_dir and not raw_name:
+        return ("plugin", raw_dir, plugin_by_dir[raw_dir]["displayName"])
+    if raw_name and raw_name in mcp_by_name and not raw_dir and raw_name not in plugin_by_dir:
+        return ("mcp", raw_name, raw_name)
+    if cand in plugin_by_dir:
+        return ("plugin", cand, plugin_by_dir[cand]["displayName"])
+    if cand in mcp_by_name:
+        return ("mcp", cand, cand)
+    return ("", "", "")
+
+
 def classify_intent(
     user_input: str,
     disabled_plugins: list[dict[str, Any]],
     cfg: dict[str, Any],
     disabled_mcps: list[dict[str, Any]] | None = None,
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     """Classify whether user_input requires any disabled plugin or standalone MCP."""
     classifier_cfg = cfg.get("classifier", {}) if isinstance(cfg.get("classifier"), dict) else {}
     provider = resolve_provider(classifier_cfg)
     timeout = _safe_float(classifier_cfg.get("timeoutSec", 3.0), 3.0, 0.2, 30.0)
+    if timeout_override is not None:
+        capped = _safe_float(timeout_override, timeout, 0.2, 30.0)
+        timeout = min(timeout, capped)
     threshold = _safe_float(classifier_cfg.get("confidenceThreshold", 0.72), 0.72, 0.0, 1.0)
     mcps_list = list(disabled_mcps or [])
 
@@ -299,9 +360,11 @@ def classify_intent(
 
     user_prompt = _build_user_prompt(user_input, disabled_plugins, disabled_mcps=mcps_list)
 
-    # Index targets by prefixed id AND bare dir/name for backward compatibility
     plugin_by_dir = {p["dir"]: p for p in disabled_plugins}
-    mcp_by_name = {m["name"]: m for m in mcps_list}
+    mcp_by_name: dict[str, dict[str, Any]] = {}
+    for m in mcps_list:
+        if m["name"] not in mcp_by_name or m.get("scope") == "global":
+            mcp_by_name[m["name"]] = m
 
     started = time.monotonic()
     try:
@@ -337,8 +400,7 @@ def classify_intent(
                 "latencyMs": latency_ms,
             }
 
-        valid_matches: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
+        candidates: list[dict[str, Any]] = []
         for item in raw_matches:
             if not isinstance(item, dict):
                 return {
@@ -351,12 +413,34 @@ def classify_intent(
                     "latencyMs": latency_ms,
                 }
 
-            raw_id = str(item.get("id") or item.get("dir") or item.get("name") or "").strip()
-            if not raw_id:
-                continue
+            raw_id = str(item.get("id") or "").strip()
+            raw_dir = str(item.get("dir") or "").strip()
+            raw_name = str(item.get("name") or "").strip()
+            raw_kind = str(item.get("kind") or "").strip().lower()
+            if not (raw_id or raw_dir or raw_name):
+                return {
+                    "ok": False,
+                    "errorType": "invalid_schema",
+                    "error": "Classifier match entry missing target identifier",
+                    "matched": [],
+                    "provider": provider,
+                    "model": model_used,
+                    "latencyMs": latency_ms,
+                }
 
+            raw_conf = item.get("confidence")
+            if isinstance(raw_conf, bool):
+                return {
+                    "ok": False,
+                    "errorType": "invalid_schema",
+                    "error": "Classifier confidence must be numeric, not boolean",
+                    "matched": [],
+                    "provider": provider,
+                    "model": model_used,
+                    "latencyMs": latency_ms,
+                }
             try:
-                conf = float(item.get("confidence"))
+                conf = float(raw_conf)
             except (TypeError, ValueError):
                 return {
                     "ok": False,
@@ -378,38 +462,16 @@ def classify_intent(
                     "latencyMs": latency_ms,
                 }
 
-            target_kind = ""
-            target_key = ""
-            display_name = ""
-            if raw_id.startswith("plugin:"):
-                p_dir = raw_id[7:].strip()
-                if p_dir in plugin_by_dir:
-                    target_kind = "plugin"
-                    target_key = p_dir
-                    display_name = plugin_by_dir[p_dir]["displayName"]
-            elif raw_id.startswith("mcp:"):
-                m_name = raw_id[4:].strip()
-                if m_name in mcp_by_name:
-                    target_kind = "mcp"
-                    target_key = m_name
-                    display_name = m_name
-            elif raw_id in plugin_by_dir:
-                target_kind = "plugin"
-                target_key = raw_id
-                display_name = plugin_by_dir[raw_id]["displayName"]
-            elif raw_id in mcp_by_name:
-                target_kind = "mcp"
-                target_key = raw_id
-                display_name = raw_id
+            if conf < threshold:
+                continue
 
+            target_kind, target_key, display_name = _resolve_match_target(
+                raw_id, raw_dir, raw_name, raw_kind, plugin_by_dir, mcp_by_name
+            )
             if not target_kind:
                 continue
 
             canonical_id = f"{target_kind}:{target_key}"
-            if canonical_id in seen_ids or conf < threshold:
-                continue
-            seen_ids.add(canonical_id)
-
             entry_out: dict[str, Any] = {
                 "id": canonical_id,
                 "kind": target_kind,
@@ -419,15 +481,27 @@ def classify_intent(
             }
             if target_kind == "plugin":
                 entry_out["dir"] = target_key
+                entry_out["dirVerified"] = bool(plugin_by_dir[target_key].get("dirVerified", True))
             else:
                 entry_out["name"] = target_key
-            valid_matches.append(entry_out)
+                entry_out["scope"] = mcp_by_name[target_key].get("scope", "global")
+            candidates.append(entry_out)
 
-        valid_matches.sort(key=lambda m: m["confidence"], reverse=True)
+        candidates.sort(key=lambda m: m["confidence"], reverse=True)
+        deduped: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for entry_out in candidates:
+            if entry_out["id"] in seen_ids:
+                continue
+            seen_ids.add(entry_out["id"])
+            deduped.append(entry_out)
+            if len(deduped) >= 2:
+                break
+
         return {
             "ok": True,
             "skipped": False,
-            "matched": valid_matches[:2],
+            "matched": deduped,
             "provider": provider,
             "model": model_used,
             "latencyMs": latency_ms,

@@ -89,9 +89,12 @@ def locked_state(path: Path) -> Iterator[dict[str, Any]]:
             lock_handle = None
 
     state = load_state(path)
+    before_dump = json.dumps(state, sort_keys=True, ensure_ascii=False)
     try:
         yield state
-        save_state(path, state)
+        after_dump = json.dumps(state, sort_keys=True, ensure_ascii=False)
+        if after_dump != before_dump:
+            save_state(path, state)
     finally:
         if lock_handle is not None:
             try:
@@ -114,6 +117,7 @@ def get_conv_state(state: dict[str, Any], conv_id: str) -> dict[str, Any]:
             "initialCatalogInjected": False,
             "lastCatalogDigest": "",
             "lastRefreshStep": 0,
+            "lastObservedStep": 0,
             "lastEffectiveMode": "native",
             "activeTurn": {
                 "turnStartStep": 0,

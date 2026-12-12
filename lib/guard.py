@@ -66,9 +66,14 @@ def _is_potential_bypass_tool(tool_name: str, args: dict[str, Any]) -> bool:
 def _format_match_target(m: dict[str, Any]) -> str:
     if m.get("kind") == "mcp" or (not m.get("dir") and m.get("name")):
         m_name = str(m.get("name") or m.get("displayName") or "")
+        scope = m.get("scope", "global")
+        if scope == "workspace":
+            return f"独立 MCP `{m_name}`（请在项目 `.agents/mcp_config.json` 中开启）"
         return f"独立 MCP `{m_name}`（可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启）"
     p_dir = str(m.get("dir") or "")
     display = str(m.get("displayName") or p_dir)
+    if not m.get("dirVerified", True):
+        return f"插件 {display}（请在 Plugin Router 面板确认并开启）"
     return f"[{display}](customization://{p_dir})"
 
 
@@ -98,17 +103,18 @@ def evaluate_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
     with locked_state(state_path) as state:
         conv = get_conv_state(state, conv_id)
         active_turn = conv.setdefault("activeTurn", {})
+        turn_start_step = int(active_turn.get("turnStartStep", 0) or 0)
+        turn_is_fresh = step_idx is None or step_idx >= turn_start_step
 
         if "question" in tool_name.lower():
-            active_turn["asked"] = True
+            if turn_is_fresh:
+                active_turn["asked"] = True
             return {"decision": "allow"}
 
         asked = bool(active_turn.get("asked", False))
         if asked:
             return {"decision": "allow"}
 
-        turn_start_step = int(active_turn.get("turnStartStep", 0) or 0)
-        turn_is_fresh = step_idx is None or step_idx >= turn_start_step
         turn_mode = str(active_turn.get("effectiveTurnMode") or active_turn.get("mode") or "native")
 
         # Mode B active-turn guard: warn before silent bypass if ask_question hasn't run

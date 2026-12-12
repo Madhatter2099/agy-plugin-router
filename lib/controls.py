@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
 from lib.config import (
     get_active_env_overrides,
     get_config_path,
@@ -64,7 +65,17 @@ def resolve_workspace_paths(explicit_paths: list[str] | None = None) -> list[str
                         continue
                 except Exception:
                     pass
-            candidates.extend(part.strip() for part in raw.split(os.pathsep) if part.strip())
+            if "file://" in raw:
+                for part in re.split(r"(?:\r?\n|;|:(?=file://))", raw):
+                    cleaned_part = part.strip()
+                    if not cleaned_part:
+                        continue
+                    if cleaned_part.startswith("file://"):
+                        candidates.append(cleaned_part)
+                    else:
+                        candidates.extend(sub.strip() for sub in cleaned_part.split(os.pathsep) if sub.strip())
+            else:
+                candidates.extend(part.strip() for part in raw.split(os.pathsep) if part.strip())
 
     if not candidates:
         try:
@@ -249,6 +260,8 @@ def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[s
                 {
                     "id": f"global:{name}",
                     "name": name,
+                    "displayName": name,
+                    "description": "",
                     "scope": "global",
                     "transport": "http" if target.startswith(("http://", "https://")) else "stdio",
                     "target": target[:100],
@@ -256,6 +269,9 @@ def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[s
                     "configPath": "~/.gemini/config/mcp_config.json",
                     "shadowsGlobal": False,
                     "canToggle": True,
+                    "toggleBlockedReason": "",
+                    "discoverySource": "cli_fallback",
+                    "routedByHooks": False,
                     "toolCount": 0,
                     "toolSummaries": [],
                 }
@@ -307,15 +323,18 @@ def collect_dashboard_snapshot(
 
     for p in inv["all"]:
         p_dir = p["dir"]
+        dir_verified = bool(p.get("dirVerified", True))
         is_self = p_dir == "agy-plugin-router"
         is_builtin = bool(p.get("isBuiltin", False))
         enabled = not bool(p.get("disabled", False))
         routed = (not is_self) and (p_dir not in exclude_dirs)
-        can_toggle = (not is_self) and (not is_builtin)
+        can_toggle = dir_verified and bool(PLUGIN_DIR_RE.match(p_dir)) and (not is_self) and (not is_builtin)
+        link = f"customization://{p_dir}" if dir_verified else ""
 
         plugins_out.append(
             {
                 "dir": p_dir,
+                "dirVerified": dir_verified,
                 "name": p["name"],
                 "displayName": p["displayName"],
                 "description": p.get("description", ""),
@@ -329,7 +348,7 @@ def collect_dashboard_snapshot(
                 "mcpNames": list(p.get("mcpNames") or []),
                 "skillCount": int(p.get("skillCount", 0)),
                 "skillNames": list(p.get("skillNames") or []),
-                "customizationLink": f"customization://{p_dir}",
+                "customizationLink": link,
             }
         )
 
@@ -342,7 +361,7 @@ def collect_dashboard_snapshot(
                     "pluginDisplayName": p["displayName"],
                     "enabled": enabled,
                     "canTogglePlugin": can_toggle,
-                    "customizationLink": f"customization://{p_dir}",
+                    "customizationLink": link,
                 }
             )
 
@@ -360,7 +379,7 @@ def collect_dashboard_snapshot(
                     "pluginDisplayName": p["displayName"],
                     "enabled": enabled,
                     "canTogglePlugin": can_toggle,
-                    "customizationLink": f"customization://{p_dir}",
+                    "customizationLink": link,
                 }
             )
 
@@ -394,13 +413,21 @@ def collect_dashboard_snapshot(
     skills_on = len(standalone_skills) + sum(1 for s in bundled_skills if s["enabled"])
     skills_total = len(standalone_skills) + len(bundled_skills)
 
+    update_cfg = persisted_cfg.get("update", {}) if isinstance(persisted_cfg.get("update"), dict) else {}
+
     return {
         "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "pluginVersion": PLUGIN_VERSION,
         "discoverySource": inv["source"],
         "workspacePaths": resolved_ws,
         "agyAvailable": find_agy_binary() is not None,
         "notice": notice,
         "noticeLevel": notice_level,
+        "update": {
+            "repo": str(update_cfg.get("repo") or DEFAULT_UPDATE_REPO),
+            "channel": str(update_cfg.get("channel") or "auto"),
+            "autoCheckOnOpen": bool(update_cfg.get("autoCheckOnOpen", True)),
+        },
         "summary": {
             "pluginsTotal": len(plugins_out),
             "pluginsOn": plugins_on,

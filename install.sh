@@ -34,6 +34,18 @@ if [ ! -f "$SCRIPT_DIR/ui/dist/dashboard.html" ]; then
   exit 1
 fi
 
+verify_target_identity() {
+  manifest="$1/plugin.json"
+  if [ ! -f "$manifest" ]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("name") == "agy-plugin-router" else 1)' "$manifest" 2>/dev/null
+    return $?
+  fi
+  grep -q '"agy-plugin-router"' "$manifest"
+}
+
 TARGET_PARENT=$(dirname -- "$TARGET_DIR")
 TARGET_BASE=$(basename -- "$TARGET_DIR")
 mkdir -p "$TARGET_PARENT"
@@ -46,21 +58,26 @@ if [ "$SCRIPT_DIR" = "$TARGET_CANON" ]; then
 fi
 
 if [ -e "$TARGET_CANON" ]; then
-  if [ ! -d "$TARGET_CANON" ] || [ ! -f "$TARGET_CANON/plugin.json" ] || ! grep -q '"agy-plugin-router"' "$TARGET_CANON/plugin.json"; then
+  if [ ! -d "$TARGET_CANON" ] || ! verify_target_identity "$TARGET_CANON"; then
     echo "Error: target exists and does not appear to be an agy-plugin-router installation: $TARGET_CANON" >&2
     exit 1
   fi
 fi
 
-STAGE_DIR="$TARGET_PARENT_CANON/.agy-plugin-router.staging.$$"
-BACKUP_DIR="$TARGET_PARENT_CANON/.agy-plugin-router.bak.$$"
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agy-plugin-router-install.XXXXXX")
+STAGE_DIR="$WORK_DIR/stage"
+BACKUP_DIR="$WORK_DIR/backup"
+MOVED_OLD=0
+INSTALLED_NEW=0
 
-cleanup_stage() {
-  rm -rf "$STAGE_DIR" 2>/dev/null || true
+cleanup_work() {
+  if [ "$MOVED_OLD" -eq 1 ] && [ "$INSTALLED_NEW" -eq 0 ] && [ -d "$BACKUP_DIR" ] && [ ! -e "$TARGET_CANON" ]; then
+    mv "$BACKUP_DIR" "$TARGET_CANON" 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR" 2>/dev/null || true
 }
-trap cleanup_stage EXIT
+trap cleanup_work EXIT INT TERM
 
-rm -rf "$STAGE_DIR" "$BACKUP_DIR"
 mkdir -p "$STAGE_DIR/ui/dist"
 
 cp "$SCRIPT_DIR/plugin.json" "$STAGE_DIR/"
@@ -84,14 +101,13 @@ fi
 
 if [ -d "$TARGET_CANON" ]; then
   mv "$TARGET_CANON" "$BACKUP_DIR"
+  MOVED_OLD=1
 fi
 
 if mv "$STAGE_DIR" "$TARGET_CANON"; then
+  INSTALLED_NEW=1
   rm -rf "$BACKUP_DIR"
 else
-  if [ -d "$BACKUP_DIR" ] && [ ! -e "$TARGET_CANON" ]; then
-    mv "$BACKUP_DIR" "$TARGET_CANON"
-  fi
   exit 1
 fi
 

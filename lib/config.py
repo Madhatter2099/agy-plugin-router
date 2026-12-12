@@ -5,9 +5,19 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+from lib import DEFAULT_UPDATE_REPO
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",  # "auto" | "native" | "classifier"
@@ -32,6 +42,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "guard": {
         "enabled": True,
         "customRules": [],
+    },
+    "update": {
+        "repo": DEFAULT_UPDATE_REPO,
+        "channel": "auto",  # "auto" | "release" | "main"
+        "autoCheckOnOpen": True,
     },
     "excludeDirs": ["agy-plugin-router"],
     "excludeMcps": [],
@@ -130,6 +145,14 @@ def get_active_env_overrides() -> dict[str, str]:
         if parsed is not None:
             active["guard.enabled"] = str(parsed).lower()
 
+    upd_repo = env_map.get("AGY_ROUTER_UPDATE_REPO", "").strip()
+    if upd_repo and REPO_RE.match(upd_repo):
+        active["update.repo"] = upd_repo
+
+    upd_channel = env_map.get("AGY_ROUTER_UPDATE_CHANNEL", "").strip().lower()
+    if upd_channel in {"auto", "release", "main"}:
+        active["update.channel"] = upd_channel
+
     return active
 
 
@@ -176,26 +199,65 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
         if parsed is not None:
             cfg["guard"]["enabled"] = parsed
 
+    upd_repo = env_map.get("AGY_ROUTER_UPDATE_REPO", "").strip()
+    if upd_repo and REPO_RE.match(upd_repo):
+        cfg["update"]["repo"] = upd_repo
+
+    upd_channel = env_map.get("AGY_ROUTER_UPDATE_CHANNEL", "").strip().lower()
+    if upd_channel in {"auto", "release", "main"}:
+        cfg["update"]["channel"] = upd_channel
+
     return cfg
+
+
+def _normalize_config_shape(raw_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Ensure top-level sections, types, and exclusions stay well-formed."""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if isinstance(raw_cfg, dict):
+        merged = _deep_merge(cfg, raw_cfg)
+    else:
+        merged = cfg
+
+    mode = str(merged.get("mode") or "auto").strip().lower()
+    merged["mode"] = mode if mode in {"auto", "native", "classifier"} else "auto"
+
+    for section in ("native", "classifier", "guard", "update"):
+        if not isinstance(merged.get(section), dict):
+            merged[section] = copy.deepcopy(DEFAULT_CONFIG[section])
+        else:
+            for k, default_val in DEFAULT_CONFIG[section].items():
+                if k not in merged[section]:
+                    merged[section][k] = copy.deepcopy(default_val)
+
+    upd = merged["update"]
+    repo_val = str(upd.get("repo") or DEFAULT_UPDATE_REPO).strip()
+    upd["repo"] = repo_val if REPO_RE.match(repo_val) else DEFAULT_UPDATE_REPO
+    ch_val = str(upd.get("channel") or "auto").strip().lower()
+    upd["channel"] = ch_val if ch_val in {"auto", "release", "main"} else "auto"
+    upd["autoCheckOnOpen"] = bool(upd.get("autoCheckOnOpen", True))
+
+    raw_excl_dirs = merged.get("excludeDirs") if isinstance(merged.get("excludeDirs"), list) else []
+    excl = {str(x).strip() for x in raw_excl_dirs if str(x).strip()} | {"agy-plugin-router"}
+    merged["excludeDirs"] = sorted(excl)
+
+    raw_excl_mcps = merged.get("excludeMcps") if isinstance(merged.get("excludeMcps"), list) else []
+    excl_mcp = {str(x).strip() for x in raw_excl_mcps if str(x).strip()}
+    merged["excludeMcps"] = sorted(excl_mcp)
+    return merged
 
 
 def load_persisted_config(config_path: Path | None = None) -> dict[str, Any]:
     """Load persisted disk configuration merged with defaults (no env overrides)."""
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
     path = config_path or get_config_path()
+    raw_obj: dict[str, Any] = {}
     try:
         if path.is_file():
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                cfg = _deep_merge(cfg, raw)
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_obj = loaded
     except Exception:
         pass
-    # Always ensure self-exclusion stays present on persisted config
-    excl = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
-    cfg["excludeDirs"] = sorted(str(x) for x in excl if str(x).strip())
-    excl_mcp = set(cfg.get("excludeMcps") or [])
-    cfg["excludeMcps"] = sorted(str(x) for x in excl_mcp if str(x).strip())
-    return cfg
+    return _normalize_config_shape(raw_obj)
 
 
 def load_effective_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -234,16 +296,36 @@ def update_persisted_config(
     mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
     config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Mutate ONLY disk-persisted config (never writing env overrides to disk)."""
-    persisted = load_persisted_config(config_path=config_path)
-    maybe_new = mutator(persisted)
-    updated = maybe_new if isinstance(maybe_new, dict) else persisted
-    excl = set(updated.get("excludeDirs") or []) | {"agy-plugin-router"}
-    updated["excludeDirs"] = sorted(str(x) for x in excl if str(x).strip())
-    excl_mcp = set(updated.get("excludeMcps") or [])
-    updated["excludeMcps"] = sorted(str(x) for x in excl_mcp if str(x).strip())
-    save_config(updated, config_path=config_path)
-    return updated
+    """Mutate ONLY disk-persisted config under advisory lock (never writing env overrides)."""
+    path = config_path or get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_handle = None
+    try:
+        if fcntl is not None:
+            lock_handle = open(path.with_suffix(".lock"), "a+", encoding="utf-8")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        if lock_handle is not None:
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+            lock_handle = None
+
+    try:
+        persisted = load_persisted_config(config_path=path)
+        maybe_new = mutator(persisted)
+        updated = _normalize_config_shape(maybe_new if isinstance(maybe_new, dict) else persisted)
+        save_config(updated, config_path=path)
+        return updated
+    finally:
+        if lock_handle is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+            except Exception:
+                pass
 
 
 def resolve_provider(classifier_cfg: dict[str, Any]) -> str:

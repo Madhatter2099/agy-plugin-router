@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sys
 import tempfile
@@ -15,8 +16,8 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from lib import PLUGIN_VERSION
-from lib.config import DEFAULT_CONFIG, load_effective_config, update_persisted_config
+from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
+from lib.config import DEFAULT_CONFIG, REPO_RE, load_effective_config, update_persisted_config
 from lib.controls import (
     collect_dashboard_snapshot,
     resolve_workspace_paths,
@@ -25,6 +26,7 @@ from lib.controls import (
     toggle_plugin_routing,
     toggle_standalone_mcp,
 )
+from lib.updater import apply_update, check_for_updates
 from scripts.pre_invocation import run_pre_invocation
 
 APP_URI = "ui://plugin-router/dashboard.html"
@@ -96,10 +98,19 @@ def _require_bool(args: dict[str, Any], key: str) -> bool:
     return val
 
 
-def _optional_workspace_paths(args: dict[str, Any]) -> list[str] | None:
-    raw = args.get("workspace_paths")
-    if raw is None:
+def _optional_bool(args: dict[str, Any], key: str) -> bool | None:
+    if key not in args:
         return None
+    val = args.get(key)
+    if not isinstance(val, bool):
+        raise InvalidParamsError(f"Parameter '{key}' must be a boolean")
+    return val
+
+
+def _optional_workspace_paths(args: dict[str, Any]) -> list[str] | None:
+    if "workspace_paths" not in args:
+        return None
+    raw = args.get("workspace_paths")
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise InvalidParamsError("Parameter 'workspace_paths' must be an array of strings")
     return resolve_workspace_paths(raw)
@@ -241,6 +252,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "render_user_markdown": {"type": "boolean"},
                     "guard_enabled": {"type": "boolean"},
                     "include_builtin": {"type": "boolean"},
+                    "update_repo": {"type": "string"},
+                    "update_channel": {"type": "string"},
+                    "update_auto_check": {"type": "boolean"},
                     "reset": {"type": "boolean"},
                     "workspace_paths": {"type": "array", "items": {"type": "string"}},
                 },
@@ -264,14 +278,57 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
             "_meta": {"ui": {"visibility": ["app"]}},
         },
+        {
+            "name": "router_check_update",
+            "title": "Check GitHub Update",
+            "description": "App-only check for newer Plugin Router releases or main branch updates on GitHub.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "force": {"type": "boolean"},
+                    "channel": {"type": "string"},
+                    "workspace_paths": {"type": "array", "items": {"type": "string"}},
+                },
+                "additionalProperties": False,
+            },
+            "_meta": {"ui": {"visibility": ["app"]}},
+        },
+        {
+            "name": "router_apply_update",
+            "title": "Apply GitHub Update",
+            "description": "App-only safe download, strict validation, and atomic installation of Plugin Router update.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string"},
+                    "force_reinstall": {"type": "boolean"},
+                    "workspace_paths": {"type": "array", "items": {"type": "string"}},
+                },
+                "additionalProperties": False,
+            },
+            "_meta": {"ui": {"visibility": ["app"]}},
+        },
     ]
 
 
+_TOOL_DEF_MAP = {t["name"]: t for t in _tool_definitions()}
+
+
+def _validate_known_properties(name: str, args: dict[str, Any]) -> None:
+    tool_def = _TOOL_DEF_MAP.get(name)
+    if not tool_def:
+        raise KeyError(name)
+    schema = tool_def.get("inputSchema", {})
+    if schema.get("additionalProperties") is False:
+        allowed = set((schema.get("properties") or {}).keys())
+        unknown = sorted(set(args.keys()) - allowed)
+        if unknown:
+            raise InvalidParamsError(f"Unknown parameter(s) for '{name}': {', '.join(unknown)}")
+
+
 def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    raw_inc = args.get("include_builtin")
-    if raw_inc is not None and not isinstance(raw_inc, bool):
-        raise InvalidParamsError("Parameter 'include_builtin' must be a boolean")
-    inc_flag = raw_inc if isinstance(raw_inc, bool) else None
+    _validate_known_properties(name, args)
+    inc_flag = _optional_bool(args, "include_builtin")
     ws_paths = _optional_workspace_paths(args)
 
     if name in {"open_plugin_router", "router_get_snapshot"}:
@@ -313,6 +370,15 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "router_toggle_mcp":
         srv_name = _require_str(args, "server_name")
         target_enabled = _require_bool(args, "enabled")
+        pre_snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        matching_entries = [m for m in pre_snap.get("standaloneMcps", []) if m["name"] == srv_name]
+        global_entry = next((m for m in matching_entries if m.get("scope") == "global"), None)
+        if matching_entries and global_entry is None:
+            msg = f"工作区级独立 MCP `{srv_name}` 暂不支持通过 agy CLI 切换，请在项目 `.agents/mcp_config.json` 中修改。"
+            pre_snap["notice"] = msg
+            pre_snap["noticeLevel"] = "warning"
+            return _tool_err(msg, pre_snap)
+
         res = toggle_standalone_mcp(srv_name, target_enabled)
         if not res.get("ok"):
             snap = collect_dashboard_snapshot(
@@ -324,22 +390,25 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _tool_err(str(res.get("error") or "切换 MCP 状态失败"), snap)
 
         snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
-        matched = next((m for m in snap.get("standaloneMcps", []) if m["name"] == srv_name), None)
+        matched = next(
+            (m for m in snap.get("standaloneMcps", []) if m["name"] == srv_name and m.get("scope") == "global"),
+            None,
+        )
         action_label = "启用" if target_enabled else "停用"
         if matched is None:
             snap["toggleStatus"] = "missing"
-            snap["notice"] = f"已执行 CLI 切换独立 MCP `{srv_name}`，但重扫未在配置文件中发现该条目。"
+            snap["notice"] = f"已执行 CLI 切换独立 MCP `{srv_name}`，但重扫未在全局配置文件中发现该条目。"
             snap["noticeLevel"] = "warning"
         elif bool(not matched["disabled"]) != target_enabled:
             snap["toggleStatus"] = "pending_reload"
             snap["notice"] = (
                 f"已执行 `agy mcp {'enable' if target_enabled else 'disable'} {srv_name}`，"
-                "重扫状态仍未变更，请检查工作区配置覆盖。"
+                "重扫状态仍未变更，请检查宿主状态或工作区配置覆盖。"
             )
             snap["noticeLevel"] = "warning"
         else:
             snap["toggleStatus"] = "confirmed"
-            snap["notice"] = f"已{action_label}独立 MCP：{srv_name}"
+            snap["notice"] = f"已{action_label}全局独立 MCP：{srv_name}"
             snap["noticeLevel"] = "success"
         return _tool_ok(snap)
 
@@ -374,7 +443,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _tool_ok(snap)
 
     if name == "router_save_config":
-        if args.get("reset") is True:
+        reset_flag = _optional_bool(args, "reset")
+        if reset_flag is True:
             update_persisted_config(lambda _old: copy.deepcopy(DEFAULT_CONFIG))
             snap = collect_dashboard_snapshot(
                 workspace_paths=ws_paths,
@@ -384,23 +454,35 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             )
             return _tool_ok(snap)
 
+        clear_key_flag = _optional_bool(args, "clear_api_key")
+        _optional_bool(args, "render_user_markdown")
+        _optional_bool(args, "guard_enabled")
+        _optional_bool(args, "update_auto_check")
+
         def _mutate_persisted(cfg: dict[str, Any]) -> dict[str, Any]:
             if "mode" in args:
-                mode = str(args.get("mode") or "").strip().lower()
+                if not isinstance(args.get("mode"), str):
+                    raise InvalidParamsError("Parameter 'mode' must be a string")
+                mode = args["mode"].strip().lower()
                 if mode not in {"auto", "native", "classifier"}:
                     raise InvalidParamsError("Parameter 'mode' must be auto, native, or classifier")
                 cfg["mode"] = mode
 
             if "provider" in args:
-                provider = str(args.get("provider") or "").strip().lower()
+                if not isinstance(args.get("provider"), str):
+                    raise InvalidParamsError("Parameter 'provider' must be a string")
+                provider = args["provider"].strip().lower()
                 if provider not in {"auto", "gemini", "openai", "ollama"}:
                     raise InvalidParamsError("Parameter 'provider' must be auto, gemini, openai, or ollama")
                 cfg["classifier"]["provider"] = provider
 
-            if args.get("clear_api_key") is True:
+            if clear_key_flag is True:
                 cfg["classifier"]["apiKey"] = ""
-            elif isinstance(args.get("api_key"), str) and args["api_key"].strip():
-                cfg["classifier"]["apiKey"] = args["api_key"].strip()
+            elif "api_key" in args:
+                if not isinstance(args.get("api_key"), str):
+                    raise InvalidParamsError("Parameter 'api_key' must be a string")
+                if args["api_key"].strip():
+                    cfg["classifier"]["apiKey"] = args["api_key"].strip()
 
             for arg_k, cfg_k in (
                 ("base_url", "baseUrl"),
@@ -413,19 +495,20 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         raise InvalidParamsError(f"Parameter '{arg_k}' must be a string")
                     cfg["classifier"][cfg_k] = args[arg_k].strip()
 
-            if "confidence_threshold" in args and args["confidence_threshold"] is not None:
-                try:
-                    val = float(args["confidence_threshold"])
-                except (TypeError, ValueError):
+            if "confidence_threshold" in args:
+                raw_thr = args["confidence_threshold"]
+                if isinstance(raw_thr, bool) or not isinstance(raw_thr, (int, float)):
                     raise InvalidParamsError("Parameter 'confidence_threshold' must be numeric")
+                val = float(raw_thr)
+                if not math.isfinite(val):
+                    raise InvalidParamsError("Parameter 'confidence_threshold' must be finite")
                 cfg["classifier"]["confidenceThreshold"] = round(min(1.0, max(0.0, val)), 2)
 
-            if "refresh_interval_steps" in args and args["refresh_interval_steps"] is not None:
-                try:
-                    steps = int(args["refresh_interval_steps"])
-                except (TypeError, ValueError):
+            if "refresh_interval_steps" in args:
+                raw_steps = args["refresh_interval_steps"]
+                if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
                     raise InvalidParamsError("Parameter 'refresh_interval_steps' must be an integer")
-                cfg["native"]["refreshIntervalSteps"] = max(1, steps)
+                cfg["native"]["refreshIntervalSteps"] = max(1, raw_steps)
 
             if "render_user_markdown" in args:
                 cfg["classifier"]["renderUserMarkdown"] = _require_bool(args, "render_user_markdown")
@@ -435,6 +518,25 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
             if "include_builtin" in args:
                 cfg["native"]["includeBuiltin"] = _require_bool(args, "include_builtin")
+
+            if "update_repo" in args:
+                if not isinstance(args["update_repo"], str):
+                    raise InvalidParamsError("Parameter 'update_repo' must be a string")
+                repo_val = args["update_repo"].strip() or DEFAULT_UPDATE_REPO
+                if not REPO_RE.match(repo_val):
+                    raise InvalidParamsError("Parameter 'update_repo' must use owner/repo format")
+                cfg.setdefault("update", {})["repo"] = repo_val
+
+            if "update_channel" in args:
+                if not isinstance(args["update_channel"], str):
+                    raise InvalidParamsError("Parameter 'update_channel' must be a string")
+                ch_val = args["update_channel"].strip().lower()
+                if ch_val not in {"auto", "release", "main"}:
+                    raise InvalidParamsError("Parameter 'update_channel' must be auto, release, or main")
+                cfg.setdefault("update", {})["channel"] = ch_val
+
+            if "update_auto_check" in args:
+                cfg.setdefault("update", {})["autoCheckOnOpen"] = _require_bool(args, "update_auto_check")
 
             return cfg
 
@@ -450,11 +552,14 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "router_test_prompt":
         prompt = _require_str(args, "prompt")
         cfg = load_effective_config()
-        override_mode = str(args.get("mode") or "").strip().lower()
-        if override_mode:
-            if override_mode not in {"auto", "native", "classifier"}:
-                raise InvalidParamsError("Parameter 'mode' must be auto, native, or classifier")
-            cfg["mode"] = override_mode
+        if "mode" in args:
+            if not isinstance(args.get("mode"), str):
+                raise InvalidParamsError("Parameter 'mode' must be a string")
+            override_mode = args["mode"].strip().lower()
+            if override_mode:
+                if override_mode not in {"auto", "native", "classifier"}:
+                    raise InvalidParamsError("Parameter 'mode' must be auto, native, or classifier")
+                cfg["mode"] = override_mode
 
         effective_ws = resolve_workspace_paths(ws_paths)
         with tempfile.TemporaryDirectory(prefix="agy_router_ui_test_") as tmp_dir:
@@ -473,6 +578,52 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
             "structuredContent": result,
             "isError": False,
+        }
+
+    if name == "router_check_update":
+        force = bool(_optional_bool(args, "force") or False)
+        ch_override = ""
+        if "channel" in args:
+            if not isinstance(args.get("channel"), str):
+                raise InvalidParamsError("Parameter 'channel' must be a string")
+            ch_override = args["channel"].strip().lower()
+            if ch_override and ch_override not in {"auto", "release", "main"}:
+                raise InvalidParamsError("Parameter 'channel' must be auto, release, or main")
+        eff_cfg = load_effective_config()
+        upd_cfg = eff_cfg.get("update", {}) if isinstance(eff_cfg.get("update"), dict) else {}
+        res = check_for_updates(
+            repo=str(upd_cfg.get("repo") or DEFAULT_UPDATE_REPO),
+            channel=ch_override or str(upd_cfg.get("channel") or "auto"),
+            force=force,
+            plugin_root=PLUGIN_ROOT,
+        )
+        return {
+            "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+            "structuredContent": res,
+            "isError": not bool(res.get("ok")),
+        }
+
+    if name == "router_apply_update":
+        force_reinstall = bool(_optional_bool(args, "force_reinstall") or False)
+        ch_override = ""
+        if "channel" in args:
+            if not isinstance(args.get("channel"), str):
+                raise InvalidParamsError("Parameter 'channel' must be a string")
+            ch_override = args["channel"].strip().lower()
+            if ch_override and ch_override not in {"auto", "release", "main"}:
+                raise InvalidParamsError("Parameter 'channel' must be auto, release, or main")
+        eff_cfg = load_effective_config()
+        upd_cfg = eff_cfg.get("update", {}) if isinstance(eff_cfg.get("update"), dict) else {}
+        res = apply_update(
+            repo=str(upd_cfg.get("repo") or DEFAULT_UPDATE_REPO),
+            channel=ch_override or str(upd_cfg.get("channel") or "auto"),
+            force_reinstall=force_reinstall,
+            plugin_root=PLUGIN_ROOT,
+        )
+        return {
+            "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+            "structuredContent": res,
+            "isError": not bool(res.get("ok")),
         }
 
     raise KeyError(name)
