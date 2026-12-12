@@ -16,7 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lib.inventory import fetch_via_filesystem, fetch_via_lsrpc, strip_jsonc
+from lib.controls import collect_dashboard_snapshot, toggle_plugin, toggle_plugin_routing
+from lib.inventory import (
+    discover_standalone_mcps,
+    discover_standalone_skills,
+    fetch_via_filesystem,
+    fetch_via_lsrpc,
+    strip_jsonc,
+)
 
 
 class _MockServer:
@@ -586,6 +593,183 @@ class RouterTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+
+    def test_standalone_discovery_and_controls_masking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "gemini_cfg"
+            agents_dir = root / "user_agents"
+            ws_dir = root / "workspace"
+            (cfg_dir / "skills" / "global-skill").mkdir(parents=True)
+            (agents_dir / "skills" / "agent-skill").mkdir(parents=True)
+            (ws_dir / ".agents" / "skills" / "ws-skill").mkdir(parents=True)
+            (cfg_dir / "plugins" / "demo-plugin").mkdir(parents=True)
+
+            (cfg_dir / "mcp_config.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "sqlite-local": {"command": "sqlite-mcp", "args": ["/tmp/a.db"], "disabled": False},
+                            "remote-http": {"url": "https://example.com/mcp", "disabled": True},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cfg_dir / "skills" / "global-skill" / "SKILL.md").write_text(
+                "---\nname: global-skill\ndescription: Global test skill.\n---\n",
+                encoding="utf-8",
+            )
+            (agents_dir / "skills" / "agent-skill" / "SKILL.md").write_text(
+                "---\nname: agent-skill\ndescription: Agent test skill.\n---\n",
+                encoding="utf-8",
+            )
+            (ws_dir / ".agents" / "skills" / "ws-skill" / "SKILL.md").write_text(
+                "---\nname: ws-skill\ndescription: Workspace test skill.\n---\n",
+                encoding="utf-8",
+            )
+
+            mcps = discover_standalone_mcps(workspace_paths=[str(ws_dir)], gemini_config_dir=cfg_dir)
+            self.assertEqual([m["name"] for m in mcps], ["remote-http", "sqlite-local"])
+            self.assertTrue(mcps[0]["disabled"])
+            self.assertEqual(mcps[0]["transport"], "http")
+            self.assertFalse(mcps[1]["disabled"])
+
+            skills = discover_standalone_skills(
+                workspace_paths=[str(ws_dir)],
+                gemini_config_dir=cfg_dir,
+                agents_dir=agents_dir,
+            )
+            self.assertEqual({s["name"] for s in skills}, {"global-skill", "agent-skill", "ws-skill"})
+
+            # Self protection & invalid plugin dir guard
+            self_res = toggle_plugin("agy-plugin-router", False)
+            self.assertFalse(self_res["ok"])
+            bad_res = toggle_plugin("../evil", False)
+            self.assertFalse(bad_res["ok"])
+
+            # Routing toggle keeps agy-plugin-router excluded and persists config
+            cfg_path = root / "router_cfg" / "config.json"
+            r1 = toggle_plugin_routing("demo-plugin", False, config_path=cfg_path)
+            self.assertTrue(r1["ok"])
+            self.assertIn("demo-plugin", r1["excludeDirs"])
+            self.assertIn("agy-plugin-router", r1["excludeDirs"])
+
+            # Snapshot masks raw secret
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_obj.setdefault("classifier", {})["apiKey"] = "AIzaSecretKey123456789"
+            cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+
+            def lsrpc_handler(path, headers, body):
+                return (200, {"plugins": _sample_lsrpc_plugins()})
+
+            old_ls = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+            old_tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+            try:
+                with _MockServer(lsrpc_handler) as srv:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{srv.port}"
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok"
+                    snap = collect_dashboard_snapshot(
+                        workspace_paths=[str(ws_dir)],
+                        config_path=cfg_path,
+                        gemini_config_dir=cfg_dir,
+                        agents_dir=agents_dir,
+                    )
+            finally:
+                if old_ls is None:
+                    os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+                else:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_ls
+                if old_tok is None:
+                    os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+                else:
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_tok
+
+            self.assertNotIn("AIzaSecretKey123456789", json.dumps(snap))
+            self.assertTrue(snap["config"]["classifier"]["apiKeySet"])
+            self_plugin = next(p for p in snap["plugins"] if p["dir"] == "agy-plugin-router")
+            self.assertTrue(self_plugin["isSelf"])
+            self.assertFalse(self_plugin["canToggle"])
+            self.assertGreaterEqual(len(snap["bundledMcps"]), 2)
+            self.assertGreaterEqual(len(snap["bundledSkills"]), 1)
+
+    def test_mcp_server_stdio_end_to_end(self) -> None:
+        def lsrpc_handler(path, headers, body):
+            return (200, {"plugins": _sample_lsrpc_plugins()})
+
+        with _MockServer(lsrpc_handler) as lsrpc_srv, tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "agy-plugin-router"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "AGY_ROUTER_DATA_DIR": str(data_dir),
+                    "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
+                    "ANTIGRAVITY_CSRF_TOKEN": "tok",
+                }
+            )
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://plugin-router/dashboard.html"}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "open_plugin_router", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "router_toggle_routing", "arguments": {"plugin_dir": "cua-driver", "routed": False}}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "router_save_config",
+                        "arguments": {
+                            "mode": "classifier",
+                            "provider": "gemini",
+                            "api_key": "AIzaHiddenSecret9999",
+                            "confidence_threshold": 0.78,
+                        },
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "router_test_prompt", "arguments": {"prompt": "hello", "mode": "native"}}},
+            ]
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "mcp_server.py")],
+                input="\n".join(json.dumps(r) for r in requests) + "\n",
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            responses = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
+
+            self.assertEqual(set(responses.keys()), {1, 2, 3, 4, 5, 6, 7, 8})
+            tools = responses[2]["result"]["tools"]
+            launcher = next(t for t in tools if t["name"] == "open_plugin_router")
+            self.assertEqual(launcher["_meta"]["ui"]["resourceUri"], "ui://plugin-router/dashboard.html")
+            ep_types = {ep["type"] for ep in launcher["_meta"]["com.google.antigravity/ui"]["entrypoints"]}
+            self.assertEqual(ep_types, {"aux_pane", "global"})
+            for other in tools:
+                if other["name"] != "open_plugin_router":
+                    self.assertEqual(other["_meta"]["ui"]["visibility"], ["app"])
+
+            res_read = responses[4]["result"]["contents"][0]
+            self.assertEqual(res_read["mimeType"], "text/html;profile=mcp-app")
+            self.assertIn("Plugin Router", res_read["text"])
+
+            open_sc = responses[5]["result"]["structuredContent"]
+            self.assertGreaterEqual(open_sc["summary"]["pluginsTotal"], 4)
+
+            route_sc = responses[6]["result"]["structuredContent"]
+            self.assertIn("cua-driver", route_sc["config"]["excludeDirs"])
+
+            save_sc = responses[7]["result"]["structuredContent"]
+            self.assertTrue(save_sc["config"]["classifier"]["apiKeySet"])
+            self.assertNotIn("AIzaHiddenSecret9999", json.dumps(save_sc))
+            cfg_mode = os.stat(data_dir / "config.json").st_mode & 0o777
+            self.assertEqual(cfg_mode, 0o600)
+
+            test_sc = responses[8]["result"]["structuredContent"]
+            self.assertTrue(test_sc["ok"])
+            self.assertEqual(test_sc["meta"]["mode"], "native")
 
 
 if __name__ == "__main__":

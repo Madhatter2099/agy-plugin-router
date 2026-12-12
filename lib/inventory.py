@@ -341,9 +341,12 @@ def discover_plugins(
     include_builtin: bool = False,
     exclude_dirs: list[str] | None = None,
     gemini_config_dir: Path | None = None,
+    include_self: bool = False,
 ) -> dict[str, Any]:
     """Discover installed plugins, preferring Language Server RPC over filesystem."""
-    excluded = set(exclude_dirs or []) | {"agy-plugin-router"}
+    excluded = set(exclude_dirs or [])
+    if not include_self:
+        excluded.add("agy-plugin-router")
 
     plugins = fetch_via_lsrpc(workspace_paths)
     source = "lsrpc"
@@ -368,6 +371,105 @@ def discover_plugins(
         "enabled": enabled,
         "disabled": disabled,
     }
+
+
+def discover_standalone_mcps(
+    workspace_paths: list[str] | None = None,
+    gemini_config_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover standalone MCP servers in global and workspace mcp_config.json."""
+    root_cfg_dir = gemini_config_dir or (Path.home() / ".gemini" / "config")
+    candidates: list[tuple[Path, str]] = []
+    for ws in workspace_paths or []:
+        if not ws:
+            continue
+        ws_clean = ws[7:] if ws.startswith("file://") else ws
+        candidates.append((Path(ws_clean) / ".agents" / "mcp_config.json", "workspace"))
+    candidates.append((root_cfg_dir / "mcp_config.json", "global"))
+
+    servers: dict[str, dict[str, Any]] = {}
+    for cfg_path, scope in candidates:
+        try:
+            if not cfg_path.is_file():
+                continue
+            data = json.loads(strip_jsonc(cfg_path.read_text(encoding="utf-8")))
+            raw_map = data.get("mcpServers") if isinstance(data, dict) else None
+            if not isinstance(raw_map, dict):
+                continue
+            for srv_name, entry in raw_map.items():
+                name = str(srv_name).strip()
+                if not name or name in servers or not isinstance(entry, dict):
+                    continue
+                raw_url = str(entry.get("url") or entry.get("serverUrl") or "").strip()
+                cmd = str(entry.get("command") or "").strip()
+                args = entry.get("args") if isinstance(entry.get("args"), list) else []
+                transport = "http" if raw_url else "stdio"
+                target = raw_url if raw_url else " ".join([cmd] + [str(a) for a in args[:3]]).strip()
+                servers[name] = {
+                    "name": name,
+                    "scope": scope,
+                    "transport": transport,
+                    "target": _clean_text(target, max_chars=100),
+                    "disabled": bool(entry.get("disabled", False)),
+                    "configPath": str(cfg_path),
+                    "canToggle": True,
+                }
+        except Exception:
+            continue
+
+    return sorted(servers.values(), key=lambda item: (item["scope"], item["name"].lower()))
+
+
+def discover_standalone_skills(
+    workspace_paths: list[str] | None = None,
+    gemini_config_dir: Path | None = None,
+    agents_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover standalone skills outside plugins (read-only metadata)."""
+    root_cfg_dir = gemini_config_dir or (Path.home() / ".gemini" / "config")
+    user_agents_dir = agents_dir or (Path.home() / ".agents")
+
+    scan_roots: list[tuple[Path, str]] = []
+    for ws in workspace_paths or []:
+        if not ws:
+            continue
+        ws_clean = ws[7:] if ws.startswith("file://") else ws
+        scan_roots.append((Path(ws_clean) / ".agents" / "skills", "workspace"))
+    scan_roots.append((root_cfg_dir / "skills", "global"))
+    scan_roots.append((user_agents_dir / "skills", "agents"))
+
+    found: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for skills_root, scope in scan_roots:
+        if not skills_root.is_dir():
+            continue
+        try:
+            children = sorted(skills_root.iterdir())
+        except Exception:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            skill_md = child / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            resolved = str(skill_md.resolve())
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            s_name, s_desc = _parse_skill_frontmatter(skill_md)
+            found.append(
+                {
+                    "name": s_name,
+                    "dir": child.name,
+                    "description": s_desc,
+                    "scope": scope,
+                    "path": str(skill_md),
+                    "canToggle": False,
+                }
+            )
+    found.sort(key=lambda item: (item["scope"], item["name"].lower()))
+    return found
 
 
 def format_compact_catalog(

@@ -1,0 +1,863 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+type TabId = "plugins" | "mcps" | "skills" | "settings";
+type StatusFilter = "all" | "on" | "off";
+
+interface PluginItem {
+  dir: string;
+  name: string;
+  displayName: string;
+  description: string;
+  enabled: boolean;
+  isBuiltin: boolean;
+  isGlobal: boolean;
+  isSelf: boolean;
+  canToggle: boolean;
+  routed: boolean;
+  mcpCount: number;
+  mcpNames: string[];
+  skillCount: number;
+  skillNames: string[];
+  customizationLink: string;
+}
+
+interface StandaloneMcpItem {
+  name: string;
+  scope: string;
+  transport: string;
+  target: string;
+  disabled: boolean;
+  configPath: string;
+  canToggle: boolean;
+}
+
+interface BundledMcpItem {
+  name: string;
+  fullName: string;
+  pluginDir: string;
+  pluginDisplayName: string;
+  enabled: boolean;
+  canTogglePlugin: boolean;
+  customizationLink: string;
+}
+
+interface BundledSkillItem {
+  name: string;
+  description: string;
+  pluginDir: string;
+  pluginDisplayName: string;
+  enabled: boolean;
+  canTogglePlugin: boolean;
+  customizationLink: string;
+}
+
+interface StandaloneSkillItem {
+  name: string;
+  dir: string;
+  description: string;
+  scope: string;
+  path: string;
+  canToggle: boolean;
+}
+
+interface Snapshot {
+  updatedAt: string;
+  discoverySource: string;
+  agyAvailable: boolean;
+  notice?: string;
+  noticeLevel?: "info" | "success" | "warning" | "error";
+  summary: {
+    pluginsTotal: number;
+    pluginsOn: number;
+    pluginsOff: number;
+    mcpsTotal: number;
+    mcpsOn: number;
+    mcpsOff: number;
+    skillsTotal: number;
+    skillsOn: number;
+    skillsOff: number;
+  };
+  plugins: PluginItem[];
+  standaloneMcps: StandaloneMcpItem[];
+  bundledMcps: BundledMcpItem[];
+  bundledSkills: BundledSkillItem[];
+  standaloneSkills: StandaloneSkillItem[];
+  config: {
+    configPath: string;
+    mode: "auto" | "native" | "classifier";
+    effectiveMode: string;
+    effectiveProvider: string;
+    native: {
+      refreshIntervalSteps: number;
+      includeBuiltin: boolean;
+    };
+    classifier: {
+      provider: "auto" | "gemini" | "openai" | "ollama";
+      apiKeySet: boolean;
+      apiKeyMasked: string;
+      baseUrl: string;
+      model: string;
+      ollamaUrl: string;
+      ollamaModel: string;
+      confidenceThreshold: number;
+      renderUserMarkdown: boolean;
+      fallbackToNativeOnError: boolean;
+    };
+    guard: {
+      enabled: boolean;
+    };
+    excludeDirs: string[];
+  };
+}
+
+interface FormDraft {
+  mode: "auto" | "native" | "classifier";
+  provider: "auto" | "gemini" | "openai" | "ollama";
+  apiKey: string;
+  clearApiKey: boolean;
+  baseUrl: string;
+  model: string;
+  ollamaUrl: string;
+  ollamaModel: string;
+  confidenceThreshold: number;
+  refreshIntervalSteps: number;
+  renderUserMarkdown: boolean;
+  guardEnabled: boolean;
+  includeBuiltin: boolean;
+}
+
+const app = new App({ name: "Plugin Router", version: "0.2.0" }, {});
+
+const state = {
+  snapshot: null as Snapshot | null,
+  activeTab: "plugins" as TabId,
+  search: "",
+  statusFilter: "all" as StatusFilter,
+  busyKey: null as string | null,
+  toastText: "" as string,
+  toastLevel: "info" as "info" | "success" | "warning" | "error",
+  form: null as FormDraft | null,
+  testPrompt: "帮我排查当前页面上的 Console 报错和 LCP 性能",
+  testMode: "auto" as "auto" | "native" | "classifier",
+  testOutput: null as Record<string, unknown> | null,
+};
+
+function esc(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isTypingInForm(): boolean {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+
+function syncFormFromSnapshot(snap: Snapshot, force = false): void {
+  if (state.form && !force) return;
+  state.form = {
+    mode: snap.config.mode,
+    provider: snap.config.classifier.provider,
+    apiKey: "",
+    clearApiKey: false,
+    baseUrl: snap.config.classifier.baseUrl || "",
+    model: snap.config.classifier.model || "",
+    ollamaUrl: snap.config.classifier.ollamaUrl || "",
+    ollamaModel: snap.config.classifier.ollamaModel || "",
+    confidenceThreshold: snap.config.classifier.confidenceThreshold ?? 0.72,
+    refreshIntervalSteps: snap.config.native.refreshIntervalSteps ?? 20,
+    renderUserMarkdown: snap.config.classifier.renderUserMarkdown !== false,
+    guardEnabled: snap.config.guard.enabled !== false,
+    includeBuiltin: Boolean(snap.config.native.includeBuiltin),
+  };
+}
+
+function applySnapshot(raw: unknown, forceFormReset = false): void {
+  if (!raw || typeof raw !== "object") return;
+  const snap = raw as Snapshot;
+  if (!Array.isArray(snap.plugins)) return;
+  state.snapshot = snap;
+  if (snap.notice) {
+    state.toastText = snap.notice;
+    state.toastLevel = snap.noticeLevel || "info";
+  }
+  syncFormFromSnapshot(snap, forceFormReset);
+  render();
+}
+
+function showToast(text: string, level: "info" | "success" | "warning" | "error" = "info"): void {
+  state.toastText = text;
+  state.toastLevel = level;
+  render();
+}
+
+async function callTool(name: string, args: Record<string, unknown>, busyKey: string, forceForm = false): Promise<void> {
+  if (state.busyKey) return;
+  state.busyKey = busyKey;
+  render();
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    if (res?.structuredContent) {
+      const sc = res.structuredContent as Record<string, unknown>;
+      if (sc.plugins) {
+        applySnapshot(sc, forceForm);
+      } else if (sc.error) {
+        showToast(String(sc.error), "error");
+      } else {
+        state.testOutput = sc;
+        render();
+      }
+    } else if (res?.isError) {
+      const txt = res.content?.map((c) => ("text" in c ? c.text : "")).join(" ") || "操作失败";
+      showToast(txt, "error");
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), "error");
+  } finally {
+    state.busyKey = null;
+    render();
+  }
+}
+
+async function copyText(text: string, label: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    showToast(`已复制 ${label}：${text}`, "success");
+  } catch {
+    showToast(`请手动复制：${text}`, "warning");
+  }
+}
+
+function matchesSearchAndStatus(parts: string[], enabled: boolean): boolean {
+  if (state.statusFilter === "on" && !enabled) return false;
+  if (state.statusFilter === "off" && enabled) return false;
+  const q = state.search.trim().toLowerCase();
+  if (!q) return true;
+  return parts.some((p) => p.toLowerCase().includes(q));
+}
+
+function renderPluginsTab(snap: Snapshot): string {
+  const filtered = snap.plugins.filter((p) =>
+    matchesSearchAndStatus([p.displayName, p.dir, p.description, ...p.skillNames, ...p.mcpNames], p.enabled)
+  );
+  if (!filtered.length) {
+    return `<div class="empty">没有匹配的插件。</div>`;
+  }
+  return `<div class="list">${filtered
+    .map((p) => {
+      const busyPlugin = state.busyKey === `plugin:${p.dir}`;
+      const busyRoute = state.busyKey === `route:${p.dir}`;
+      const lockReason = p.isSelf
+        ? "Plugin Router 自身不可在面板内关闭"
+        : p.isBuiltin
+          ? "内置插件请在 Customizations 页面管理"
+          : "";
+      return `
+        <div class="item-card">
+          <div class="item-head">
+            <div class="item-main">
+              <div class="item-title-row">
+                <span class="item-title">${esc(p.displayName)}</span>
+                <span class="mono">${esc(p.dir)}</span>
+                <span class="badge ${p.enabled ? "on" : "off"}">${p.enabled ? "已开启" : "已关闭"}</span>
+                ${p.isSelf ? `<span class="badge accent">本插件</span>` : ""}
+                ${p.isBuiltin ? `<span class="badge warn">内置</span>` : ""}
+              </div>
+              <div class="item-desc">${esc(p.description || "无简介")}</div>
+            </div>
+            <div class="controls">
+              <button
+                type="button"
+                class="switch ${p.enabled ? "checked" : ""}"
+                data-action="toggle-plugin"
+                data-dir="${esc(p.dir)}"
+                data-next="${p.enabled ? "false" : "true"}"
+                ${!p.canToggle || Boolean(state.busyKey) ? "disabled" : ""}
+                title="${esc(lockReason || (p.enabled ? "关闭插件" : "开启插件"))}"
+              ><span class="switch-knob"></span></button>
+            </div>
+          </div>
+          <div class="meta-row">
+            <div class="badges">
+              <span class="badge">MCP ${p.mcpCount}</span>
+              <span class="badge">Skills ${p.skillCount}</span>
+              ${p.isSelf ? "" : `<span class="badge">${p.routed ? "参与按需路由" : "已排除路由"}</span>`}
+            </div>
+            <div class="controls">
+              ${
+                p.isSelf
+                  ? ""
+                  : `<label class="switch-label" title="关闭后处于 OFF 状态时是否纳入自动路由提醒">
+                      <span>按需路由</span>
+                      <button
+                        type="button"
+                        class="switch ${p.routed ? "checked" : ""}"
+                        data-action="toggle-routing"
+                        data-dir="${esc(p.dir)}"
+                        data-next="${p.routed ? "false" : "true"}"
+                        ${Boolean(state.busyKey) || busyRoute || busyPlugin ? "disabled" : ""}
+                      ><span class="switch-knob"></span></button>
+                    </label>`
+              }
+              <button
+                type="button"
+                class="btn sm"
+                data-action="copy-text"
+                data-text="${esc(p.customizationLink)}"
+                data-label="直达链接"
+              >复制直达链接</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("")}</div>`;
+}
+
+function renderMcpsTab(snap: Snapshot): string {
+  const standalone = snap.standaloneMcps.filter((m) =>
+    matchesSearchAndStatus([m.name, m.target, m.scope, m.transport], !m.disabled)
+  );
+  const bundled = snap.bundledMcps.filter((m) =>
+    matchesSearchAndStatus([m.name, m.fullName, m.pluginDisplayName, m.pluginDir], m.enabled)
+  );
+
+  const standaloneHtml = `
+    <div class="section-head">
+      <span class="section-title">独立 MCP 服务（可直接在面板开关，${standalone.length} 项）</span>
+    </div>
+    ${
+      standalone.length
+        ? `<div class="list">${standalone
+            .map((m) => {
+              const enabled = !m.disabled;
+              return `
+                <div class="item-card">
+                  <div class="item-head">
+                    <div class="item-main">
+                      <div class="item-title-row">
+                        <span class="item-title">${esc(m.name)}</span>
+                        <span class="badge ${enabled ? "on" : "off"}">${enabled ? "已启用" : "已停用"}</span>
+                        <span class="badge">${esc(m.scope)}</span>
+                        <span class="badge">${esc(m.transport)}</span>
+                      </div>
+                      <div class="item-desc mono">${esc(m.target || m.configPath)}</div>
+                    </div>
+                    <div class="controls">
+                      <button
+                        type="button"
+                        class="switch ${enabled ? "checked" : ""}"
+                        data-action="toggle-mcp"
+                        data-name="${esc(m.name)}"
+                        data-next="${enabled ? "false" : "true"}"
+                        ${Boolean(state.busyKey) ? "disabled" : ""}
+                        title="${enabled ? "停用此独立 MCP" : "启用此独立 MCP"}"
+                      ><span class="switch-knob"></span></button>
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}</div>`
+        : `<div class="empty">当前没有匹配的独立 MCP 服务（位于 mcp_config.json）。</div>`
+    }
+  `;
+
+  const bundledHtml = `
+    <div class="section-head">
+      <span class="section-title">插件内置 MCP 服务（随所属插件统一开关，${bundled.length} 项）</span>
+    </div>
+    ${
+      bundled.length
+        ? `<div class="list">${bundled
+            .map(
+              (m) => `
+              <div class="item-card">
+                <div class="item-head">
+                  <div class="item-main">
+                    <div class="item-title-row">
+                      <span class="item-title">${esc(m.name)}</span>
+                      <span class="mono">${esc(m.fullName)}</span>
+                      <span class="badge ${m.enabled ? "on" : "off"}">${m.enabled ? "运行中" : "已随插件关闭"}</span>
+                      <span class="badge accent">所属插件：${esc(m.pluginDisplayName)}</span>
+                    </div>
+                  </div>
+                  <div class="controls">
+                    <label class="switch-label">
+                      <span>插件开关</span>
+                      <button
+                        type="button"
+                        class="switch ${m.enabled ? "checked" : ""}"
+                        data-action="toggle-plugin"
+                        data-dir="${esc(m.pluginDir)}"
+                        data-next="${m.enabled ? "false" : "true"}"
+                        ${!m.canTogglePlugin || Boolean(state.busyKey) ? "disabled" : ""}
+                      ><span class="switch-knob"></span></button>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            `
+            )
+            .join("")}</div>`
+        : `<div class="empty">没有匹配的插件内置 MCP。</div>`
+    }
+  `;
+
+  return `${standaloneHtml}${bundledHtml}`;
+}
+
+function renderSkillsTab(snap: Snapshot): string {
+  const bundled = snap.bundledSkills.filter((s) =>
+    matchesSearchAndStatus([s.name, s.description, s.pluginDisplayName, s.pluginDir], s.enabled)
+  );
+  const standalone = snap.standaloneSkills.filter((s) =>
+    matchesSearchAndStatus([s.name, s.description, s.scope, s.path], true)
+  );
+
+  const bundledHtml = `
+    <div class="section-head">
+      <span class="section-title">插件内置 Skills（随所属插件统一开关，${bundled.length} 项）</span>
+    </div>
+    ${
+      bundled.length
+        ? `<div class="list">${bundled
+            .map(
+              (s) => `
+              <div class="item-card">
+                <div class="item-head">
+                  <div class="item-main">
+                    <div class="item-title-row">
+                      <span class="item-title">${esc(s.name)}</span>
+                      <span class="badge ${s.enabled ? "on" : "off"}">${s.enabled ? "已加载" : "未加载"}</span>
+                      <span class="badge accent">插件：${esc(s.pluginDisplayName)}</span>
+                    </div>
+                    ${s.description ? `<div class="item-desc">${esc(s.description)}</div>` : ""}
+                  </div>
+                  <div class="controls">
+                    <label class="switch-label">
+                      <span>插件开关</span>
+                      <button
+                        type="button"
+                        class="switch ${s.enabled ? "checked" : ""}"
+                        data-action="toggle-plugin"
+                        data-dir="${esc(s.pluginDir)}"
+                        data-next="${s.enabled ? "false" : "true"}"
+                        ${!s.canTogglePlugin || Boolean(state.busyKey) ? "disabled" : ""}
+                      ><span class="switch-knob"></span></button>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            `
+            )
+            .join("")}</div>`
+        : `<div class="empty">没有匹配的插件内置 Skill。</div>`
+    }
+  `;
+
+  const standaloneHtml = `
+    <div class="section-head">
+      <span class="section-title">独立散装 Skills（Antigravity 无独立 CLI 开关，只读展示，${standalone.length} 项）</span>
+    </div>
+    ${
+      standalone.length
+        ? `<div class="list">${standalone
+            .map(
+              (s) => `
+              <div class="item-card">
+                <div class="item-head">
+                  <div class="item-main">
+                    <div class="item-title-row">
+                      <span class="item-title">${esc(s.name)}</span>
+                      <span class="badge on">已发现（只读）</span>
+                      <span class="badge">${esc(s.scope)}</span>
+                    </div>
+                    ${s.description ? `<div class="item-desc">${esc(s.description)}</div>` : ""}
+                    <div class="item-desc mono">${esc(s.path)}</div>
+                  </div>
+                </div>
+              </div>
+            `
+            )
+            .join("")}</div>`
+        : `<div class="empty">当前没有匹配的独立 Skill。</div>`
+    }
+  `;
+
+  return `${bundledHtml}${standaloneHtml}`;
+}
+
+function renderSettingsTab(snap: Snapshot): string {
+  const f = state.form!;
+  return `
+    <div class="item-card">
+      <div class="item-title-row">
+        <span class="item-title">路由模式与后端配置</span>
+        <span class="badge accent">当前生效：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)})</span>
+      </div>
+      <div class="item-desc mono">配置文件：${esc(snap.config.configPath)}</div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="cfg-mode">运行模式（mode）</label>
+          <select id="cfg-mode">
+            <option value="auto" ${f.mode === "auto" ? "selected" : ""}>auto（自动：配 Key/Ollama 用 B，否则用 A）</option>
+            <option value="native" ${f.mode === "native" ? "selected" : ""}>native（模式 A：零配置主模型路由）</option>
+            <option value="classifier" ${f.mode === "classifier" ? "selected" : ""}>classifier（模式 B：独立分类器）</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="cfg-provider">分类器后端（provider）</label>
+          <select id="cfg-provider">
+            <option value="auto" ${f.provider === "auto" ? "selected" : ""}>auto（自动识别）</option>
+            <option value="gemini" ${f.provider === "gemini" ? "selected" : ""}>gemini（Gemini REST API）</option>
+            <option value="openai" ${f.provider === "openai" ? "selected" : ""}>openai（OpenAI 兼容接口）</option>
+            <option value="ollama" ${f.provider === "ollama" ? "selected" : ""}>ollama（本地 Ollama）</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="cfg-apikey">API Key（留空保留现有：${snap.config.classifier.apiKeySet ? esc(snap.config.classifier.apiKeyMasked) : "未设置"}）</label>
+          <input id="cfg-apikey" type="password" value="${esc(f.apiKey)}" placeholder="${snap.config.classifier.apiKeySet ? "已保存密钥，输入新密钥可覆盖" : "AIza... 或 sk-..."}" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-model">云端模型名（留空使用默认）</label>
+          <input id="cfg-model" type="text" value="${esc(f.model)}" placeholder="gemini-2.5-flash-lite / gpt-4o-mini" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-baseurl">自定义 Base URL（可选）</label>
+          <input id="cfg-baseurl" type="text" value="${esc(f.baseUrl)}" placeholder="https://api.openai.com/v1" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-ollama-url">Ollama 地址（本地模式）</label>
+          <input id="cfg-ollama-url" type="text" value="${esc(f.ollamaUrl)}" placeholder="http://127.0.0.1:11434" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-ollama-model">Ollama 模型</label>
+          <input id="cfg-ollama-model" type="text" value="${esc(f.ollamaModel)}" placeholder="qwen2.5:3b" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-threshold">模式 B 置信度阈值（${f.confidenceThreshold.toFixed(2)}）</label>
+          <input id="cfg-threshold" type="range" min="0.3" max="0.95" step="0.02" value="${f.confidenceThreshold}" />
+        </div>
+
+        <div class="field">
+          <label for="cfg-refresh">模式 A 刷新间隔步数</label>
+          <input id="cfg-refresh" type="number" min="1" max="200" value="${f.refreshIntervalSteps}" />
+        </div>
+      </div>
+
+      <div class="inline-checks">
+        <label class="inline-check">
+          <input id="cfg-md" type="checkbox" ${f.renderUserMarkdown ? "checked" : ""} />
+          <span>模式 B 渲染聊天内联横幅（user_markdown）</span>
+        </label>
+        <label class="inline-check">
+          <input id="cfg-guard" type="checkbox" ${f.guardEnabled ? "checked" : ""} />
+          <span>启用 PreToolUse 防绕行守卫</span>
+        </label>
+        <label class="inline-check">
+          <input id="cfg-builtin" type="checkbox" ${f.includeBuiltin ? "checked" : ""} />
+          <span>列表包含 Antigravity 内置插件</span>
+        </label>
+        ${
+          snap.config.classifier.apiKeySet
+            ? `<label class="inline-check">
+                <input id="cfg-clear-key" type="checkbox" ${f.clearApiKey ? "checked" : ""} />
+                <span>清除已保存 API Key</span>
+              </label>`
+            : ""
+        }
+      </div>
+
+      <div class="controls">
+        <button type="button" class="btn primary" data-action="save-config" ${Boolean(state.busyKey) ? "disabled" : ""}>保存配置</button>
+        <button type="button" class="btn" data-action="reset-config" ${Boolean(state.busyKey) ? "disabled" : ""}>重置默认</button>
+      </div>
+    </div>
+
+    <div class="item-card">
+      <div class="item-title-row">
+        <span class="item-title">路由效果演练（Dry-Run）</span>
+        <span class="badge">模拟 PreInvocation</span>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="test-prompt">输入模拟用户消息</label>
+          <input id="test-prompt" type="text" value="${esc(state.testPrompt)}" />
+        </div>
+        <div class="field">
+          <label for="test-mode">测试模式</label>
+          <select id="test-mode">
+            <option value="auto" ${state.testMode === "auto" ? "selected" : ""}>auto</option>
+            <option value="native" ${state.testMode === "native" ? "selected" : ""}>native</option>
+            <option value="classifier" ${state.testMode === "classifier" ? "selected" : ""}>classifier</option>
+          </select>
+        </div>
+      </div>
+      <div class="controls">
+        <button type="button" class="btn primary" data-action="run-test" ${Boolean(state.busyKey) ? "disabled" : ""}>运行路由测试</button>
+      </div>
+      ${state.testOutput ? `<pre class="pre-box">${esc(JSON.stringify(state.testOutput, null, 2))}</pre>` : ""}
+    </div>
+  `;
+}
+
+function render(): void {
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  if (!state.snapshot) {
+    root.innerHTML = `<div class="shell"><div class="empty">正在连接 Plugin Router 服务并读取本机状态…</div></div>`;
+    return;
+  }
+
+  const snap = state.snapshot;
+  const s = snap.summary;
+  const searchBarHtml =
+    state.activeTab === "settings"
+      ? ""
+      : `
+      <div class="toolbar">
+        <input id="search-box" class="search-input" type="search" value="${esc(state.search)}" placeholder="搜索名称、目录、技能或 MCP…" />
+        <div class="filter-group">
+          <button type="button" class="chip-btn ${state.statusFilter === "all" ? "active" : ""}" data-action="set-filter" data-filter="all">全部</button>
+          <button type="button" class="chip-btn ${state.statusFilter === "on" ? "active" : ""}" data-action="set-filter" data-filter="on">已开启</button>
+          <button type="button" class="chip-btn ${state.statusFilter === "off" ? "active" : ""}" data-action="set-filter" data-filter="off">已关闭</button>
+        </div>
+      </div>
+    `;
+
+  let bodyHtml = "";
+  if (state.activeTab === "plugins") bodyHtml = renderPluginsTab(snap);
+  else if (state.activeTab === "mcps") bodyHtml = renderMcpsTab(snap);
+  else if (state.activeTab === "skills") bodyHtml = renderSkillsTab(snap);
+  else bodyHtml = renderSettingsTab(snap);
+
+  root.innerHTML = `
+    <div class="shell">
+      <div class="topbar">
+        <div class="brand">
+          <span class="brand-icon">PR</span>
+          <div>
+            <div class="brand-title">Plugin Router 控制中心</div>
+            <div class="brand-sub">模式：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)}) · 发现源：${esc(snap.discoverySource)}${snap.agyAvailable ? "" : " · 未检测到 agy CLI"}</div>
+          </div>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="btn" data-action="refresh" ${Boolean(state.busyKey) ? "disabled" : ""}>${state.busyKey ? "处理中…" : "刷新状态"}</button>
+        </div>
+      </div>
+
+      ${
+        state.toastText
+          ? `<div class="toast ${esc(state.toastLevel)}">
+              <span>${esc(state.toastText)}</span>
+              <button type="button" class="btn sm" data-action="dismiss-toast">关闭</button>
+            </div>`
+          : ""
+      }
+
+      <div class="stats-row">
+        <div class="stat-card">
+          <span class="stat-label">插件（Plugins）</span>
+          <span class="stat-value">${s.pluginsOn} 开 / ${s.pluginsOff} 关</span>
+          <span class="stat-sub">共 ${s.pluginsTotal} 个</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">MCP 服务</span>
+          <span class="stat-value">${s.mcpsOn} 开 / ${s.mcpsOff} 关</span>
+          <span class="stat-sub">独立 ${snap.standaloneMcps.length} · 内置 ${snap.bundledMcps.length}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Skills 技能</span>
+          <span class="stat-value">${s.skillsOn} 用 / ${s.skillsOff} 停</span>
+          <span class="stat-sub">插件 ${snap.bundledSkills.length} · 独立 ${snap.standaloneSkills.length}</span>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button type="button" class="tab-btn ${state.activeTab === "plugins" ? "active" : ""}" data-action="set-tab" data-tab="plugins">
+          插件管理 <span class="tab-count">${s.pluginsTotal}</span>
+        </button>
+        <button type="button" class="tab-btn ${state.activeTab === "mcps" ? "active" : ""}" data-action="set-tab" data-tab="mcps">
+          MCP 管理 <span class="tab-count">${s.mcpsTotal}</span>
+        </button>
+        <button type="button" class="tab-btn ${state.activeTab === "skills" ? "active" : ""}" data-action="set-tab" data-tab="skills">
+          Skill 管理 <span class="tab-count">${s.skillsTotal}</span>
+        </button>
+        <button type="button" class="tab-btn ${state.activeTab === "settings" ? "active" : ""}" data-action="set-tab" data-tab="settings">
+          路由配置与测试
+        </button>
+      </div>
+
+      ${searchBarHtml}
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+document.addEventListener("input", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) return;
+  if (target.id === "search-box") {
+    state.search = (target as HTMLInputElement).value;
+    const cursor = (target as HTMLInputElement).selectionStart;
+    render();
+    const box = document.getElementById("search-box") as HTMLInputElement | null;
+    if (box) {
+      box.focus();
+      if (cursor !== null) box.setSelectionRange(cursor, cursor);
+    }
+    return;
+  }
+  if (target.id === "test-prompt") {
+    state.testPrompt = (target as HTMLInputElement).value;
+    return;
+  }
+  if (!state.form) return;
+  if (target.id === "cfg-apikey") state.form.apiKey = (target as HTMLInputElement).value;
+  if (target.id === "cfg-model") state.form.model = (target as HTMLInputElement).value;
+  if (target.id === "cfg-baseurl") state.form.baseUrl = (target as HTMLInputElement).value;
+  if (target.id === "cfg-ollama-url") state.form.ollamaUrl = (target as HTMLInputElement).value;
+  if (target.id === "cfg-ollama-model") state.form.ollamaModel = (target as HTMLInputElement).value;
+  if (target.id === "cfg-refresh") state.form.refreshIntervalSteps = Number((target as HTMLInputElement).value || 20);
+  if (target.id === "cfg-threshold") {
+    state.form.confidenceThreshold = Number((target as HTMLInputElement).value || 0.72);
+    const lbl = document.querySelector('label[for="cfg-threshold"]');
+    if (lbl) lbl.textContent = `模式 B 置信度阈值（${state.form.confidenceThreshold.toFixed(2)}）`;
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) return;
+  if (target.id === "test-mode") {
+    state.testMode = (target as HTMLSelectElement).value as "auto" | "native" | "classifier";
+    return;
+  }
+  if (!state.form) return;
+  if (target.id === "cfg-mode") state.form.mode = (target as HTMLSelectElement).value as FormDraft["mode"];
+  if (target.id === "cfg-provider") state.form.provider = (target as HTMLSelectElement).value as FormDraft["provider"];
+  if (target.id === "cfg-md") state.form.renderUserMarkdown = (target as HTMLInputElement).checked;
+  if (target.id === "cfg-guard") state.form.guardEnabled = (target as HTMLInputElement).checked;
+  if (target.id === "cfg-builtin") state.form.includeBuiltin = (target as HTMLInputElement).checked;
+  if (target.id === "cfg-clear-key") state.form.clearApiKey = (target as HTMLInputElement).checked;
+});
+
+document.addEventListener("click", (ev) => {
+  const target = (ev.target as HTMLElement | null)?.closest("[data-action]") as HTMLElement | null;
+  if (!target) return;
+  const action = target.dataset.action;
+
+  if (action === "dismiss-toast") {
+    state.toastText = "";
+    render();
+  } else if (action === "set-tab") {
+    state.activeTab = (target.dataset.tab as TabId) || "plugins";
+    render();
+  } else if (action === "set-filter") {
+    state.statusFilter = (target.dataset.filter as StatusFilter) || "all";
+    render();
+  } else if (action === "refresh") {
+    void callTool("router_get_snapshot", {}, "refresh");
+  } else if (action === "toggle-plugin") {
+    const dir = target.dataset.dir || "";
+    const enabled = target.dataset.next === "true";
+    void callTool("router_toggle_plugin", { plugin_dir: dir, enabled }, `plugin:${dir}`);
+  } else if (action === "toggle-mcp") {
+    const name = target.dataset.name || "";
+    const enabled = target.dataset.next === "true";
+    void callTool("router_toggle_mcp", { server_name: name, enabled }, `mcp:${name}`);
+  } else if (action === "toggle-routing") {
+    const dir = target.dataset.dir || "";
+    const routed = target.dataset.next === "true";
+    void callTool("router_toggle_routing", { plugin_dir: dir, routed }, `route:${dir}`);
+  } else if (action === "copy-text") {
+    void copyText(target.dataset.text || "", target.dataset.label || "内容");
+  } else if (action === "save-config" && state.form) {
+    const f = state.form;
+    void callTool(
+      "router_save_config",
+      {
+        mode: f.mode,
+        provider: f.provider,
+        api_key: f.apiKey,
+        clear_api_key: f.clearApiKey,
+        base_url: f.baseUrl,
+        model: f.model,
+        ollama_url: f.ollamaUrl,
+        ollama_model: f.ollamaModel,
+        confidence_threshold: f.confidenceThreshold,
+        refresh_interval_steps: f.refreshIntervalSteps,
+        render_user_markdown: f.renderUserMarkdown,
+        guard_enabled: f.guardEnabled,
+        include_builtin: f.includeBuiltin,
+      },
+      "save-config",
+      true
+    );
+  } else if (action === "reset-config") {
+    void callTool("router_save_config", { reset: true }, "reset-config", true);
+  } else if (action === "run-test") {
+    void callTool(
+      "router_test_prompt",
+      { prompt: state.testPrompt, mode: state.testMode },
+      "run-test"
+    );
+  }
+});
+
+// Register handlers BEFORE connect() per MCP Apps SDK specification
+app.ontoolinput = () => {
+  if (!state.snapshot) render();
+};
+app.ontoolresult = (result) => {
+  if (result?.structuredContent && !isTypingInForm()) {
+    applySnapshot(result.structuredContent);
+  }
+};
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function boot(): Promise<void> {
+  render();
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (!state.snapshot) {
+    await callTool("router_get_snapshot", {}, "boot");
+  }
+}
+
+void boot();

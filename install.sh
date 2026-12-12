@@ -34,6 +34,7 @@ mkdir -p "$TARGET_DIR"
 
 cp "$SCRIPT_DIR/plugin.json" "$TARGET_DIR/"
 cp "$SCRIPT_DIR/hooks.json" "$TARGET_DIR/"
+cp "$SCRIPT_DIR/mcp_config.json" "$TARGET_DIR/"
 cp "$SCRIPT_DIR/README.md" "$TARGET_DIR/"
 cp "$SCRIPT_DIR/LICENSE" "$TARGET_DIR/"
 cp -R "$SCRIPT_DIR/assets" "$TARGET_DIR/"
@@ -41,6 +42,8 @@ cp -R "$SCRIPT_DIR/rules" "$TARGET_DIR/"
 cp -R "$SCRIPT_DIR/skills" "$TARGET_DIR/"
 cp -R "$SCRIPT_DIR/lib" "$TARGET_DIR/"
 cp -R "$SCRIPT_DIR/scripts" "$TARGET_DIR/"
+mkdir -p "$TARGET_DIR/ui/dist"
+cp "$SCRIPT_DIR/ui/dist/dashboard.html" "$TARGET_DIR/ui/dist/dashboard.html"
 
 find "$TARGET_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 chmod +x "$TARGET_DIR"/scripts/*.py

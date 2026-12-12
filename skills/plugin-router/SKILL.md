@@ -18,7 +18,12 @@ Find the installed plugin script path (prefer global plugin path, or workspace `
 CLI="$HOME/.gemini/config/plugins/agy-plugin-router/scripts/cli.py"
 ```
 
-## Common Operations
+## Interactive Control Center UI
+
+Plugin Router ships a built-in MCP App UI (`router_ui`) registered on both the left sidebar (`global`) and the right side pane (`aux_pane`).
+When the user asks to open the Plugin Router panel/dashboard or manage plugins, MCPs, and skills visually, invoke the `agy-plugin-router_router_ui` tool `open_plugin_router` (via `call_mcp_tool` with `{}`).
+
+## CLI Management Operations
 
 1. **Check status & effective mode**:
    ```bash
