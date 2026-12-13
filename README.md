@@ -2,16 +2,16 @@
 
 面向 **Google Antigravity**（Desktop 2.0 / IDE / CLI）的按需插件路由器与侧边栏控制中心：平时关闭不常用的重型插件以削减每轮上下文消耗，在任务命中对应能力时实时扫描、主动弹窗并附可点击直达链接引导开启，彻底替代手写维护的 `AGENTS.md` 插件表格。
 
-- **运行轻量**：纯 Python 3.9+ 标准库实现（零外部 Python 包，运行时零 Node.js 依赖）。
+- **运行轻量**：纯 Python 3.9+ 标准库实现（已在 POSIX 系统 `macOS` / `Linux` 验证；零外部 Python 包，运行时零 Node.js 依赖）。
 - **双模式兼容**：默认零配置开启 **模式 A（Native）**；填入 API Key 或本地 Ollama 后自动升级为 **模式 B（Classifier）**。
-- **侧边栏控制中心（MCP App）**：挂载至 Antigravity 左侧主栏与右侧 `+` 辅助面板，集中管理插件、MCP 服务与 Skills。
+- **侧边栏控制中心（MCP App）**：在 **Antigravity Desktop App（`v2.34.0+`）** 中挂载至左侧主栏与右侧 `+` 辅助面板，集中管理插件、MCP 服务与 Skills（CLI / IDE 环境通过 Hook 与 `scripts/cli.py` 管理）。
 - **开源协议**：MIT License。
 
 ---
 
 ## 一、为什么需要 Plugin Router？（Token 节省原理与样本估算）
 
-即使 Antigravity 已开启 MCP 懒加载和 Gemini 上下文缓存，同时启用大量不常用插件仍会在每一次模型请求中持续消耗上万输入 Token。
+即使 Antigravity 已开启 MCP 懒加载和 Gemini 上下文缓存，在同时开启多个重型插件的场景下，仍会在每一次模型请求中持续消耗上万输入 Token。
 
 ### 1. Google 官方机制依据
 
@@ -45,20 +45,20 @@
 
 | 组成项 | 实测体积 | 约合 Token |
 | :--- | ---: | ---: |
-| `rules/AGENTS.md` | 1,216 字符 | ≈ 304 tokens |
+| `rules/AGENTS.md` | 1,383 字符 | ≈ 346 tokens |
 | `skills/plugin-router` 注入索引行（`- plugin-router (<path>): <desc>`） | ≈ 300 字符 | ≈ 75 tokens |
 | `<mcp_servers>` 懒加载入口（`open_plugin_router`，其余 9 个工具隐藏） | 54 字符（`inputSchema` 324 字节） | ≈ 14 tokens |
-| **静态小计（模式 B 未命中轮次总开销）** | **≈ 1,570 字符** | **≈ 393 tokens** |
+| **静态小计（模式 B 未命中轮次总开销）** | **≈ 1,737 字符** | **≈ 434 tokens** |
 | 模式 A 动态注入清单（`[Plugin Router — Native Mode]`，随关闭插件/MCP 数量变化） | 实测约 2,400–2,800 字符 | ≈ 600–700 tokens |
-| **模式 A 总开销（静态 + 动态清单）** | **≈ 4,000–4,370 字符** | **≈ 1,000–1,093 tokens** |
+| **模式 A 总开销（静态 + 动态清单）** | **≈ 4,137–4,537 字符** | **≈ 1,034–1,134 tokens** |
 
 **单次模型调用基线对比**：
 
 | 方案 | 单次调用静态基线 | 相对 7 插件全开削减比例 | 单次调用净省 |
 | :--- | ---: | ---: | ---: |
 | 7 个插件全开（懒加载下限） | ≈ 10,500 tokens | 基准 | 0 |
-| 关闭 7 插件 + **Plugin Router 模式 A** | ≈ 1,000 tokens | **-90.5%** | **≈ 9,500 tokens** |
-| 关闭 7 插件 + **Plugin Router 模式 B**（未命中轮次） | ≈ 393 tokens | **-96.3%** | **≈ 10,107 tokens** |
+| 关闭 7 插件 + **Plugin Router 模式 A** | ≈ 1,034 tokens | **-90.2%** | **≈ 9,466 tokens** |
+| 关闭 7 插件 + **Plugin Router 模式 B**（未命中轮次） | ≈ 434 tokens | **-95.9%** | **≈ 10,066 tokens** |
 
 ### 3. 多轮放大效应与 Google 上下文缓存修正
 
@@ -66,21 +66,21 @@
 
 $$\Delta T_{\text{raw}} = K \times \Delta T_{\text{base}}$$
 
-以上述模式 A 样本估算（$\Delta T_{\text{base}} \approx 9{,}500\text{ tokens}$）、$K = 30$ 计算：
-- **原始输入 Token 累计节省**：$30 \times 9{,}500 = \mathbf{285{,}000\text{ tokens}}$（注：若开启模式 B，需额外减去外部轻量分类模型本身的少量请求开销）。
+以上述模式 A 样本估算（$\Delta T_{\text{base}} \approx 9{,}466\text{ tokens}$）、$K = 30$ 计算：
+- **原始输入 Token 累计节省**：$30 \times 9{,}466 = \mathbf{283{,}980\text{ tokens}}$（注：若开启模式 B，需额外减去外部轻量分类模型本身的少量请求开销）。
 - **计入 Google Implicit Caching 折扣后的等效全价 Token**（参考 2026 年 Google Gemini API 文档：[Context Caching](https://ai.google.dev/gemini-api/docs/caching)，具体倍率因模型版本与实际 TTL 命中率而异）：
   - Gemini 2.5 / 3 缓存命中读取按 `0.10x` 计费（90% 折扣），Gemini 4 按 `0.05x` 计费（95% 折扣），首次写入按全价或对应档位计费且存在 TTL 过期窗口（通常数分钟）。
   - 按 1 次冷写（`1.0x`）+ 29 次热命中计算：
-    - **Gemini 4**：$(1 + 29 \times 0.05) = 2.45\text{x}$ → 单会话净省 **≈ 23,275 等效全价输入 Token**。
-    - **Gemini 2.5 / 3**：$(1 + 29 \times 0.10) = 3.90\text{x}$ → 单会话净省 **≈ 37,050 等效全价输入 Token**。
-    - 若中途思考或切换超过缓存 TTL 触发 3 次冷重建，等效净省可达 **45,000–60,000+ 全价输入 Token**。
-- **缓存无法替代的硬收益**：上下文缓存只减单价，不压缩窗口占用。省去近 10,000 tokens 静态基线能推迟长对话触及压缩（`/compact`），同时减少前缀变动导致的缓存失效风险。
+    - **Gemini 4**：$(1 + 29 \times 0.05) = 2.45\text{x}$ → 单会话净省 **≈ 23,192 等效全价输入 Token**。
+    - **Gemini 2.5 / 3**：$(1 + 29 \times 0.10) = 3.90\text{x}$ → 单会话净省 **≈ 36,917 等效全价输入 Token**。
+    - 若中途思考或切换超过缓存 TTL 触发 3 次冷重建（按 `3 次冷写 + 27 次热命中`、`4.35x`–`5.70x` 估算），等效净省可达 **≈ 41,000–54,000+ 全价输入 Token**。
+- **缓存无法替代的硬收益**：上下文缓存只减单价，不压缩窗口占用。省去近 9,500–10,000 tokens 静态基线能推迟长对话触及压缩（`/compact`），同时减少前缀变动导致的缓存失效风险。
 
 ### 4. 盈亏平衡线与可复现验证方法
 
 - **盈亏平衡线**：
-  - **模式 A**：关闭插件静态开销超过 **~1,000 tokens**（约 4,000 字符）即净赚（任意 1 个大型插件如 `Data Agent Kit` 或 `Scientific Literature` 均远超此值；若只关 1–2 个极小插件则模式 A 不划算）。
-  - **模式 B**：主模型侧静态开销仅 **~393 tokens**（约 1,570 字符），且未命中轮次零额外注入。
+  - **模式 A**：关闭插件静态开销超过 **~1,034 tokens**（约 4,137 字符）即净赚（任意 1 个大型插件如 `Data Agent Kit` 或 `Scientific Literature` 均远超此值；若只关 1–2 个极小插件则模式 A 不划算）。
+  - **模式 B**：主模型侧静态开销仅 **~434 tokens**（约 1,737 字符），且未命中轮次零额外注入。
 - **两步自测复现**：
   1. 全开重型插件新开会话发送一句“你好”，查看当前会话的 `prompt_token_count` 或上下文用量面板数值。
   2. 关闭重型插件仅开启 `Plugin Router`，新开会话发送同一句“你好”，对比首轮输入 Token 差值即可实测基线降幅。
@@ -91,19 +91,19 @@ $$\Delta T_{\text{raw}} = K \times \Delta T_{\text{base}}$$
 
 ```mermaid
 flowchart TD
-    U["用户输入消息"] --> SS["SessionStart（初始化扫描本机关闭插件）"]
-    SS --> PI{"PreInvocation（invocationNum == 0）"}
-    PI -->|"默认：模式 A（Native）"| NA["注入精简关闭清单（约 600 tokens，每 20 步自动刷新）"]
-    PI -->|"已配 Key 或 Ollama：模式 B（Classifier）"| CL["调用轻量分类器（未命中注入 0 tokens）"]
-    CL -->|"命中关闭插件"| BANNER["界面渲染可点击横幅 + 注入定向提醒"]
-    CL -->|"网络或接口异常"| NA
-    NA --> MODEL["主模型语义判断"]
-    BANNER --> MODEL
-    MODEL -->|"命中插件能力"| ASK["调用 ask_question 弹窗 + customization:// 链接"]
-    MODEL -->|"直接调用 run_command / search_web / 子代理"| GUARD{"PreToolUse 守卫"}
-    ASK -->|"标记 asked=true"| ALLOW["放行后续操作"]
-    GUARD -->|"未弹窗且命中绕行规则或模式 B 拦截"| BLOCK["返回 decision: ask 强制确认"]
-    GUARD -->|"已询问或未命中"| ALLOW
+    USER["用户输入消息"] --> INIT["SessionStart 扫描已关闭插件与 MCP"]
+    INIT --> PRE_INV{"PreInvocation 首步触发"}
+    PRE_INV -->|默认 模式 A| MODE_A["注入精简关闭清单 约 600 tokens 每 20 步刷新"]
+    PRE_INV -->|已配 Key 或 Ollama 模式 B| MODE_B["调用轻量分类器 未命中注入 0 tokens"]
+    MODE_B -->|命中关闭能力| BANNER["渲染内联横幅并注入定向提醒"]
+    MODE_B -->|异常或超时降级| MODE_A
+    MODE_A --> LLM["主模型意图判断"]
+    BANNER --> LLM
+    LLM -->|命中插件或 MCP| PROMPT["调用 ask_question 弹窗并附启用链接"]
+    LLM -->|直接调用命令行、搜索或子代理| GUARD{"PreToolUse 守卫"}
+    PROMPT -->|标记已询问| PASS["放行后续操作"]
+    GUARD -->|未弹窗且命中拦截规则| STOP["返回 ask 决策强制人工确认"]
+    GUARD -->|已询问或未命中| PASS
 ```
 
 ### 1. 通用发现与实时状态（无需手写 `AGENTS.md`）
@@ -117,7 +117,7 @@ flowchart TD
 | 对比维度 | 模式 A：Native（默认） | 模式 B：Classifier（按需开启） |
 | :--- | :--- | :--- |
 | **配置门槛** | **零配置，开箱即用**，无需 API Key 或本地模型 | 需配置 Gemini API、OpenAI 兼容接口或本地 Ollama |
-| **主模型追加开销** | 每次会话约 600–700 tokens 动态清单（含静态共 ~1,000 tokens） | **未命中轮次 0 动态注入**（静态仅 ~393 tokens） |
+| **主模型追加开销** | 每次会话约 600–700 tokens 动态清单（含静态共 ~1,034 tokens） | **未命中轮次 0 动态注入**（静态仅 ~434 tokens） |
 | **每轮额外延迟** | **无外部模型推理延迟**（仅本地 Hook 扫描） | 仅在用户输入首步 `invocationNum == 0` 触发一次轻量分类请求 |
 | **长对话与热变化抗衰减** | 每间隔 `refreshIntervalSteps`（默认 20 步）刷新，且在关闭插件/MCP 清单、工具摘要变化或步数回退时**即时刷新** | 每轮独立分类，不受历史长度稀释 |
 | **界面与拦截联动** | 主模型发 `customization://` 链接或 MCP 开启指引并弹窗；`PreToolUse` 拦截明确绕行命令（如 `osascript` GUI 脚本） | 渲染 `metadata.user_markdown` 内联横幅；`PreToolUse` 在弹窗前对 `run_command`、`search_web` 及 `browser`/`research` 子代理触发提醒 |
@@ -125,11 +125,11 @@ flowchart TD
 
 ### 3. 侧边栏控制中心与云端一键更新（MCP App：`router_ui`）
 
-在支持 MCP App 的 **Antigravity Desktop App（`v2.34.0+`）** 中通过官方协议挂载在 **左侧主侧边栏（`global`）** 与 **右侧辅助面板 `+` 菜单（`aux_pane`）**，提供 4 个标签页与顶栏云端更新入口（CLI / IDE 等非 UI 客户端仅暴露只读 `open_plugin_router` 文本摘要，管理操作请使用 `scripts/cli.py`）：
+在支持 MCP App 的 **Antigravity Desktop App（`v2.34.0+`）** 中通过官方协议挂载在 **左侧主侧边栏（`global`）** 与 **右侧辅助面板 `+` 菜单（`aux_pane`）**，提供 4 个标签页与顶栏云端更新入口（CLI / IDE 等非 UI 客户端仅暴露只读 `open_plugin_router` 入口并禁用其余 9 个写操作/更新工具，管理操作请使用 `scripts/cli.py`）：
 
 | 标签页 / 区域 | 展示内容 | 可执行操作与底层机制 |
 | :--- | :--- | :--- |
-| **顶栏云端更新** | 当前版本徽标、待重载提示、更新日志 | 面板默认打开时异步检查 GitHub 最新 Release（无 Release 时自动回退比对 `main` 分支清单并尽量锁定提交 SHA，本地缓存 6 小时）；下载归档执行 HTTPS 域名白名单、跨主机去鉴权、路径/体积/数量限制、版本绑定及入口编译校验，检测到 `agy` 时执行 `agy plugin validate --strict`，同文件系统替换并带失败自动回滚（Git 源码目录自动禁止覆盖） |
+| **顶栏云端更新** | 当前版本徽标、待重载提示、更新日志 | 面板默认打开时异步检查 GitHub 最新 Release（无 Release 时自动回退比对 `main` 分支清单并尽量锁定提交 SHA，本地缓存 6 小时）；下载归档执行 HTTPS 域名白名单、跨主机去鉴权、路径/体积/数量限制、版本绑定及入口编译校验，检测到 `agy` 时执行 `agy plugin validate --strict`，同文件系统备份替换（暂存或校验失败时不改动原版本；Git 源码目录自动禁止覆盖） |
 | **插件管理** | 所有已装插件（含 ON/OFF、MCP 数、Skill 数） | 直接开关全局外部插件（调用官方 `agy plugin enable/disable <dir>`）；锁定自身、内置、非全局及未验证目录插件防误关；独立开关“是否纳入按需路由”；复制经过验证的 `customization://<dir>` 链接 |
 | **MCP 管理** | 独立 MCP 服务 + 插件内置 MCP 服务 | 全局独立服务（`mcp_config.json`）直接调用 `agy mcp enable/disable <name>` 并支持按插件或按实例开关“按需路由”；工作区 `.agents/mcp_config.json` 条目启用开关只读（防误切全局配置）；支持按所属插件或仅独立项筛选 |
 | **Skill 管理** | 插件内置 Skills + 独立散装 Skills | 插件内置 Skills 支持按所属插件筛选并一键开关所属插件；独立散装 Skills（`~/.gemini/config/skills`、`~/.agents/skills`、`.agents/skills`）只读展示（Antigravity 无独立 Skill CLI 禁用命令） |
@@ -178,7 +178,7 @@ sh ./uninstall.sh --project /path/to/repo
 
 ## 四、进阶配置：开启模式 B（独立轻量分类器）
 
-可以直接在控制中心的 **路由配置与测试** 标签页填写保存，或运行命令行配置：
+推荐直接在控制中心的 **路由配置与测试** 标签页填写保存，或通过环境变量 `AGY_ROUTER_API_KEY` 注入密钥（避免 `--api-key` 明文留存在 Shell 历史记录中）；命令行示例：
 
 ```bash
 CLI="$HOME/.gemini/config/plugins/agy-plugin-router/scripts/cli.py"
@@ -207,10 +207,10 @@ python3 "$CLI" configure --reset
 
 | 命令 | 用途与常用参数 |
 | :--- | :--- |
-| `status` | 查看版本、生效模式、更新源、配置路径与启用/关闭插件数（`--workspace <path>`、`--json`） |
-| `audit` | 打印所有已装插件与独立 MCP 的状态及路由标志（`--workspace`、`--include-builtin`、`--routable-only`、`--json`） |
-| `test "<prompt>"` | 模拟 `PreInvocation` 路由效果（注：模式 B 会调用已配置的分类接口）（`--mode auto\|native\|classifier`、`--workspace`、`--json`） |
-| `update` | 检查或应用 GitHub 云端更新（`--check`、`--force`、`--channel auto\|release\|main`、`--json`） |
+| `status` | 查看版本、生效模式、更新源、配置路径与启用/关闭插件数（可重复传入 `--workspace <path>`、`--json`） |
+| `audit` | 打印所有已装插件与独立 MCP 的状态及路由标志（可重复传入 `--workspace`、`--include-builtin`、`--routable-only`、`--json`） |
+| `test "<prompt>"` | 模拟 `PreInvocation` 路由效果（注：模式 B 会调用已配置的分类接口）（`--mode auto\|native\|classifier`、可重复 `--workspace`、`--json`） |
+| `update` | 检查或应用 GitHub 云端更新（`--check`、`--force` 版本相同或更高时仍强制重装、`--channel auto\|release\|main`、`--json`） |
 | `configure` | 更新配置（`--mode`、`--provider`、`--api-key`、`--base-url`、`--model`、`--ollama-url`、`--ollama-model`、`--threshold`、`--user-markdown on\|off`、`--guard on\|off`、`--refresh-steps`、`--reset`） |
 
 ### 2. 配置文件结构
@@ -286,6 +286,7 @@ python3 "$CLI" configure --reset
 | `AGY_ROUTER_WORKSPACES` | 工作区列表 | 默认工作区路径、`file://` URI 或 JSON 数组（控制中心 & CLI 兜底） |
 | `AGY_ROUTER_UPDATE_REPO` | `update.repo` | 覆盖更新源 GitHub 仓库（`owner/repo` 格式） |
 | `AGY_ROUTER_UPDATE_CHANNEL` | `update.channel` | `auto` / `release` / `main` |
+| `AGY_ROUTER_GITHUB_TOKEN` | 云端更新鉴权 | 私有仓库检查与下载专用 Token（优先级高于 `GITHUB_TOKEN`、`GH_TOKEN` 与 `gh auth token`） |
 | `AGY_ROUTER_DATA_DIR` | 配置目录 | 自定义配置与状态存储路径 |
 
 ---
@@ -295,7 +296,7 @@ python3 "$CLI" configure --reset
 ### 隐私与安全边界
 - **不直接写入宿主配置**：所有插件与 MCP 开关均通过官方 `agy plugin` / `agy mcp` CLI 执行，绝不手工改写 `~/.gemini/config/config.json`。
 - **最小数据外发**：模式 A 全程仅访问本机进程；模式 B 仅向用户自配置的分类后端发送**最新一条用户消息**与**已关闭插件/独立 MCP 的脱敏元数据**（插件名、简介、技能/工具摘要；独立 MCP **绝不外发原始连接 URL 路径/查询串或本地启动参数 `args`**，仅包含脱敏标识、可选 `description`/`displayName`、传输类型与缓存工具摘要），不传输项目源码、历史对话或密钥文件。
-- **GitHub 更新与配置安全**：在面板开启时（默认开启 `autoCheckOnOpen`）会按 6 小时缓存周期访问 GitHub 检查版本（私有仓库可复用 `GITHUB_TOKEN` / `GH_TOKEN` / 本机 `gh auth token`）；下载过程强制 HTTPS 白名单、跨站去鉴权与压缩包体积/成员数量上限；配置文件以 `0600` 权限写入，若现有 `config.json` 损坏则拒绝覆写以防意外丢配置（需恢复时使用 `configure --reset`）。
+- **GitHub 更新与配置安全**：在面板开启时（默认开启 `autoCheckOnOpen`）会按 6 小时缓存周期访问 GitHub 检查版本（私有仓库优先读取 `AGY_ROUTER_GITHUB_TOKEN`，其次 `GITHUB_TOKEN` / `GH_TOKEN` / 本机 `gh auth token`）；下载过程强制 HTTPS 白名单、跨站去鉴权与压缩包体积/成员数量上限；配置文件以 `0600` 权限写入，若现有 `config.json` 损坏则拒绝覆写以防意外丢配置（需恢复时使用 `configure --reset`）。
 - **Fail-open 容错**：任意 Hook 进程内异常均自动放行（`{}` / `{"decision": "allow"}`），不阻塞正常工作流。
 
 ### 常见问题（FAQ）
@@ -342,3 +343,9 @@ agy-plugin-router/
 ```
 
 采用 [MIT License](LICENSE) 开源。
+
+---
+
+## 八、致谢
+
+感谢 **[LINUX DO](https://linux.do)** 社区的开源分享、技术交流与反馈支持。
