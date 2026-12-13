@@ -1022,7 +1022,7 @@ class RouterTests(unittest.TestCase):
                         "tag_name": "v0.9.9",
                         "name": "v0.9.9 Release",
                         "body": "Added cloud update button.",
-                        "html_url": "https://github.com/Ni0kk-BOT2099/agy-plugin-router/releases/tag/v0.9.9",
+                        "html_url": "https://github.com/Madhatter2099/agy-plugin-router/releases/tag/v0.9.9",
                         "tarball_url": tar_url,
                     },
                 )
@@ -1153,7 +1153,7 @@ class RouterTests(unittest.TestCase):
                         "tag_name": f"v{PLUGIN_VERSION}",
                         "name": f"v{PLUGIN_VERSION}",
                         "body": "Up to date release",
-                        "html_url": "https://github.com/Ni0kk-BOT2099/agy-plugin-router/releases",
+                        "html_url": "https://github.com/Madhatter2099/agy-plugin-router/releases",
                         "tarball_url": f"http://127.0.0.1:{gh_port_box['port']}/tarball/v{PLUGIN_VERSION}.tar.gz",
                     },
                 )
@@ -1658,7 +1658,7 @@ class RouterTests(unittest.TestCase):
                         "tag_name": "v0.9.9",
                         "name": "v0.9.9",
                         "body": "Test release",
-                        "html_url": "https://github.com/Ni0kk-BOT2099/agy-plugin-router/releases",
+                        "html_url": "https://github.com/Madhatter2099/agy-plugin-router/releases",
                         "tarball_url": f"http://127.0.0.1:{port_box['port']}{active_tarball['path']}",
                     },
                 )

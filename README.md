@@ -144,7 +144,7 @@ flowchart TD
 ### 第 1 步：下载并安装
 
 ```bash
-git clone https://github.com/Ni0kk-BOT2099/agy-plugin-router.git
+git clone https://github.com/Madhatter2099/agy-plugin-router.git
 cd agy-plugin-router
 
 # 全局安装到 ~/.gemini/config/plugins/agy-plugin-router（推荐）
@@ -243,7 +243,7 @@ python3 "$CLI" configure --reset
     "customRules": []
   },
   "update": {
-    "repo": "Ni0kk-BOT2099/agy-plugin-router",
+    "repo": "Madhatter2099/agy-plugin-router",
     "channel": "auto",
     "autoCheckOnOpen": true
   },

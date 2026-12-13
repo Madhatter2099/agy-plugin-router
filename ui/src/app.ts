@@ -287,7 +287,7 @@ function syncFormFromSnapshot(snap: Snapshot, dirtyReset: DirtyResetSpec = null)
 function getEffectiveUpdateConfig(snap: Snapshot): { repo: string; channel: string; autoCheckOnOpen: boolean } {
   const upd = snap.effectiveUpdate || snap.update;
   return {
-    repo: upd?.repo || "Ni0kk-BOT2099/agy-plugin-router",
+    repo: upd?.repo || "Madhatter2099/agy-plugin-router",
     channel: upd?.channel || "auto",
     autoCheckOnOpen: upd?.autoCheckOnOpen !== false,
   };
