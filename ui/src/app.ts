@@ -18,6 +18,7 @@ interface PluginItem {
   isGlobal: boolean;
   isSelf: boolean;
   canToggle: boolean;
+  toggleBlockedReason?: string;
   routed: boolean;
   mcpCount: number;
   mcpNames: string[];
@@ -81,6 +82,10 @@ interface UpdateCheckInfo {
   channel: string;
   currentVersion: string;
   latestVersion: string;
+  processVersion?: string;
+  diskVersion?: string;
+  reloadRequired?: boolean;
+  validationPerformed?: boolean;
   tagName?: string;
   updateAvailable: boolean;
   status: string;
@@ -98,12 +103,20 @@ interface UpdateCheckInfo {
 interface Snapshot {
   updatedAt: string;
   pluginVersion?: string;
+  diskPluginVersion?: string;
+  reloadRequired?: boolean;
+  clientSupportsUi?: boolean;
   discoverySource: string;
   workspacePaths?: string[];
   agyAvailable: boolean;
   notice?: string;
   noticeLevel?: "info" | "success" | "warning" | "error";
   update?: {
+    repo: string;
+    channel: "auto" | "release" | "main";
+    autoCheckOnOpen: boolean;
+  };
+  effectiveUpdate?: {
     repo: string;
     channel: "auto" | "release" | "main";
     autoCheckOnOpen: boolean;
@@ -174,12 +187,16 @@ interface FormDraft {
 
 type DirtyResetSpec = "all" | Partial<Record<keyof FormDraft, number>> | null;
 
-const app = new App({ name: "Plugin Router", version: "0.2.2" }, {});
+const app = new App({ name: "Plugin Router", version: "0.2.3" }, {});
 
 const state = {
   snapshot: null as Snapshot | null,
   pendingSnapshot: null as Snapshot | null,
   workspacePaths: null as string[] | null,
+  hostDeliveredSnapshot: false,
+  snapshotSeq: 0,
+  lastAppliedSeq: 0,
+  lastUpdateContextKey: "" as string,
   bootError: "" as string,
   activeTab: "plugins" as TabId,
   search: "",
@@ -267,10 +284,38 @@ function syncFormFromSnapshot(snap: Snapshot, dirtyReset: DirtyResetSpec = null)
   state.form = merged;
 }
 
-function applySnapshot(raw: unknown, dirtyReset: DirtyResetSpec = null): void {
+function getEffectiveUpdateConfig(snap: Snapshot): { repo: string; channel: string; autoCheckOnOpen: boolean } {
+  const upd = snap.effectiveUpdate || snap.update;
+  return {
+    repo: upd?.repo || "Ni0kk-BOT2099/agy-plugin-router",
+    channel: upd?.channel || "auto",
+    autoCheckOnOpen: upd?.autoCheckOnOpen !== false,
+  };
+}
+
+function getUpdateContextKey(snap: Snapshot): string {
+  const eff = getEffectiveUpdateConfig(snap);
+  const diskVer = snap.diskPluginVersion || snap.pluginVersion || "0.2.3";
+  return `${eff.repo}|${eff.channel}|${diskVer}`;
+}
+
+function applySnapshot(
+  raw: unknown,
+  dirtyReset: DirtyResetSpec = null,
+  sourceSeq = 0,
+  fromHostResult = false
+): void {
   if (!raw || typeof raw !== "object") return;
   const snap = raw as Snapshot;
   if (!Array.isArray(snap.plugins)) return;
+  if (!fromHostResult && sourceSeq > 0 && sourceSeq < state.lastAppliedSeq) return;
+  if (fromHostResult) {
+    state.hostDeliveredSnapshot = true;
+    state.lastAppliedSeq = Math.max(state.lastAppliedSeq, state.snapshotSeq + 1);
+  } else if (sourceSeq > 0) {
+    state.lastAppliedSeq = Math.max(state.lastAppliedSeq, sourceSeq);
+  }
+
   state.bootError = "";
   state.snapshot = snap;
   if (Array.isArray(snap.workspacePaths)) {
@@ -281,12 +326,22 @@ function applySnapshot(raw: unknown, dirtyReset: DirtyResetSpec = null): void {
     state.toastText = snap.notice;
     state.toastLevel = snap.noticeLevel || "info";
   }
+
+  const nextUpdateKey = getUpdateContextKey(snap);
+  const updateCtxChanged = Boolean(state.lastUpdateContextKey && state.lastUpdateContextKey !== nextUpdateKey);
+  state.lastUpdateContextKey = nextUpdateKey;
+  if (updateCtxChanged) {
+    state.updateInfo = null;
+    state.updateBannerDismissed = false;
+  }
+
   syncFormFromSnapshot(snap, dirtyReset);
   render();
 
-  if (!state.updateCheckTriggered && snap.update?.autoCheckOnOpen !== false) {
+  const effUpd = getEffectiveUpdateConfig(snap);
+  if ((!state.updateCheckTriggered || updateCtxChanged) && effUpd.autoCheckOnOpen) {
     state.updateCheckTriggered = true;
-    void checkUpdate(false, true);
+    void checkUpdate(updateCtxChanged, true);
   }
 }
 
@@ -304,13 +359,14 @@ async function callTool(
 ): Promise<void> {
   if (state.busyKey) return;
   state.busyKey = busyKey;
+  const reqSeq = ++state.snapshotSeq;
   render();
   try {
     const res = await app.callServerTool({ name, arguments: withWorkspace(args) });
     if (res?.structuredContent) {
       const sc = res.structuredContent as Record<string, unknown>;
       if (sc.plugins) {
-        applySnapshot(sc, dirtyReset);
+        applySnapshot(sc, dirtyReset, reqSeq, false);
       } else if (sc.error) {
         showToast(String(sc.error), "error");
       } else {
@@ -354,6 +410,8 @@ async function checkUpdate(force: boolean, silent: boolean): Promise<void> {
           showToast(sc.error || "检查更新失败", "warning");
         } else if (sc.updateAvailable) {
           showToast(`发现新版本 v${sc.latestVersion}（当前 v${sc.currentVersion}）`, "info");
+        } else if (sc.status === "ahead") {
+          showToast(`本地版本 v${sc.currentVersion} 领先远端 v${sc.latestVersion}`, "info");
         } else {
           showToast(`当前已是最新版本 v${sc.currentVersion}`, "success");
         }
@@ -376,9 +434,15 @@ async function applyCloudUpdate(): Promise<void> {
   state.updateBusy = true;
   render();
   try {
+    const applyArgs: Record<string, unknown> = {};
+    if (state.updateInfo?.ok) {
+      if (state.updateInfo.latestVersion) applyArgs.expected_version = state.updateInfo.latestVersion;
+      if (state.updateInfo.repo) applyArgs.expected_repo = state.updateInfo.repo;
+      if (state.updateInfo.channel) applyArgs.expected_channel = state.updateInfo.channel;
+    }
     const res = await app.callServerTool({
       name: "router_apply_update",
-      arguments: withWorkspace({}),
+      arguments: withWorkspace(applyArgs),
     });
     const sc = (res?.structuredContent || {}) as Record<string, unknown>;
     if (sc.check && typeof sc.check === "object") {
@@ -387,11 +451,16 @@ async function applyCloudUpdate(): Promise<void> {
     if (sc.ok && sc.updated) {
       state.lastUpdateHint = String(sc.restartHint || "已更新至最新版本，请重开控制中心面板以加载新版界面。");
       state.updateBannerDismissed = false;
-      showToast(`已成功更新到 v${String(sc.newVersion || "")}`, "success");
+      if (state.snapshot && sc.newVersion) {
+        state.snapshot.diskPluginVersion = String(sc.newVersion);
+        state.snapshot.reloadRequired = Boolean(sc.reloadRequired ?? (String(sc.newVersion) !== (state.snapshot.pluginVersion || "")));
+      }
+      const level = sc.validationPerformed === false ? "warning" : "success";
+      showToast(`已更新到 v${String(sc.newVersion || "")}${sc.validationPerformed === false ? "（未执行 agy 严格校验）" : ""}`, level);
     } else if (sc.ok && sc.alreadyUpToDate) {
       showToast(`当前已是最新版本 v${String(sc.currentVersion || "")}`, "success");
     } else {
-      showToast(String(sc.error || "更新失败，已保持当前版本"), "error");
+      showToast(String(sc.error || "更新失败"), "error");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -501,13 +570,17 @@ function renderPluginsTab(snap: Snapshot): string {
       const busyPlugin = state.busyKey === `plugin:${p.dir}`;
       const busyRoute = state.busyKey === `route:${p.dir}`;
       const dirVerified = p.dirVerified !== false;
-      const lockReason = p.isSelf
-        ? "Plugin Router 自身不可在面板内关闭"
-        : p.isBuiltin
-          ? "内置插件请在 Customizations 页面管理"
-          : !dirVerified
-            ? "未验证真实目录名，暂不可通过 CLI 切换"
-            : "";
+      const lockReason = p.toggleBlockedReason || (
+        p.isSelf
+          ? "Plugin Router 自身不可在面板内关闭"
+          : p.isBuiltin
+            ? "内置插件请在 Customizations 页面管理"
+            : !dirVerified
+              ? "未验证真实目录名，暂不可通过 CLI 切换"
+              : !p.isGlobal
+                ? "项目级插件暂不支持通过 CLI 直接切换"
+                : ""
+      );
       return `
         <div class="item-card">
           <div class="item-head">
@@ -607,6 +680,11 @@ function renderMcpsTab(snap: Snapshot): string {
                 : enabled
                   ? "停用此独立 MCP"
                   : "启用此独立 MCP";
+              const routeKey = m.scope === "workspace" && m.id ? m.id : m.name;
+              const routeHint =
+                m.scope === "workspace"
+                  ? "停用时是否按当前工作区实例单独纳入或排除按需路由"
+                  : "停用时是否纳入按需路由提醒";
               return `
                 <div class="item-card">
                   <div class="item-head">
@@ -641,13 +719,13 @@ function renderMcpsTab(snap: Snapshot): string {
                       <span class="mono">${esc(m.configPath)}</span>
                     </div>
                     <div class="controls">
-                      <label class="switch-label" title="停用时是否纳入按需路由提醒">
+                      <label class="switch-label" title="${esc(routeHint)}">
                         <span>按需路由</span>
                         <button
                           type="button"
                           class="switch ${m.routed ? "checked" : ""}"
                           data-action="toggle-mcp-routing"
-                          data-name="${esc(m.name)}"
+                          data-name="${esc(routeKey)}"
                           data-next="${m.routed ? "false" : "true"}"
                           ${Boolean(state.busyKey) ? "disabled" : ""}
                         ><span class="switch-knob"></span></button>
@@ -707,8 +785,16 @@ function renderMcpsTab(snap: Snapshot): string {
     }
   `;
 
-  if (isStandaloneOnly) return standaloneHtml;
-  if (selectedPluginDir) return bundledHtml;
+  if (isStandaloneOnly) {
+    return standalone.length
+      ? standaloneHtml
+      : `<div class="empty">没有匹配的独立 MCP。${(state.search || state.statusFilter !== "all" || filterVal !== "all") ? ` <button type="button" class="btn sm" data-action="clear-filters">清除筛选</button>` : ""}</div>`;
+  }
+  if (selectedPluginDir) {
+    return bundled.length
+      ? bundledHtml
+      : `<div class="empty">插件「${esc(selectedPluginName)}」下没有匹配的 MCP。${(state.search || state.statusFilter !== "all" || filterVal !== "all") ? ` <button type="button" class="btn sm" data-action="clear-filters">清除筛选</button>` : ""}</div>`;
+  }
   return `${standaloneHtml}${bundledHtml}`;
 }
 
@@ -803,18 +889,29 @@ function renderSkillsTab(snap: Snapshot): string {
     }
   `;
 
-  if (isStandaloneOnly) return standaloneHtml;
-  if (selectedPluginDir) return bundledHtml;
+  if (isStandaloneOnly) {
+    return standalone.length
+      ? standaloneHtml
+      : `<div class="empty">没有匹配的独立 Skill。${(state.search || state.statusFilter !== "all" || filterVal !== "all") ? ` <button type="button" class="btn sm" data-action="clear-filters">清除筛选</button>` : ""}</div>`;
+  }
+  if (selectedPluginDir) {
+    return bundled.length
+      ? bundledHtml
+      : `<div class="empty">插件「${esc(selectedPluginName)}」下没有匹配的 Skill。${(state.search || state.statusFilter !== "all" || filterVal !== "all") ? ` <button type="button" class="btn sm" data-action="clear-filters">清除筛选</button>` : ""}</div>`;
+  }
   return `${bundledHtml}${standaloneHtml}`;
 }
 
 function renderSettingsTab(snap: Snapshot): string {
   const f = state.form!;
+  const isResetting = state.busyKey === "reset-config";
+  const formDisabledAttr = isResetting ? "disabled" : "";
   const envKeys = Object.entries(snap.config.envOverrides || {});
   const envNotice = envKeys.length
     ? `<div class="toast warning"><span>检测到环境变量覆盖（本次保存不会把环境变量写入磁盘）：${esc(envKeys.map(([k, v]) => `${k}=${v}`).join("，"))}</span></div>`
     : "";
 
+  const effUpd = getEffectiveUpdateConfig(snap);
   return `
     ${envNotice}
     <div class="item-card">
@@ -823,12 +920,12 @@ function renderSettingsTab(snap: Snapshot): string {
         <span class="badge accent">当前生效：${esc(snap.config.effectiveMode)} (${esc(snap.config.effectiveProvider)})</span>
         <span id="dirty-badge" class="badge warn" style="${state.dirtyFields.size ? "" : "display:none"}">未保存修改 ${state.dirtyFields.size} 项</span>
       </div>
-      <div class="item-desc mono">配置文件：${esc(snap.config.configPath)} · 更新源：${esc(snap.update?.repo || "Ni0kk-BOT2099/agy-plugin-router")}</div>
+      <div class="item-desc mono">配置文件：${esc(snap.config.configPath)} · 生效更新源：${esc(effUpd.repo)}（${esc(effUpd.channel)}）</div>
 
       <div class="form-grid">
         <div class="field">
           <label for="cfg-mode">运行模式（mode）</label>
-          <select id="cfg-mode">
+          <select id="cfg-mode" ${formDisabledAttr}>
             <option value="auto" ${f.mode === "auto" ? "selected" : ""}>auto（自动：配 Key/Ollama 用 B，否则用 A）</option>
             <option value="native" ${f.mode === "native" ? "selected" : ""}>native（模式 A：零配置主模型路由）</option>
             <option value="classifier" ${f.mode === "classifier" ? "selected" : ""}>classifier（模式 B：独立分类器）</option>
@@ -837,7 +934,7 @@ function renderSettingsTab(snap: Snapshot): string {
 
         <div class="field">
           <label for="cfg-provider">分类器后端（provider）</label>
-          <select id="cfg-provider">
+          <select id="cfg-provider" ${formDisabledAttr}>
             <option value="auto" ${f.provider === "auto" ? "selected" : ""}>auto（自动识别）</option>
             <option value="gemini" ${f.provider === "gemini" ? "selected" : ""}>gemini（Gemini REST API）</option>
             <option value="openai" ${f.provider === "openai" ? "selected" : ""}>openai（OpenAI 兼容接口）</option>
@@ -847,42 +944,42 @@ function renderSettingsTab(snap: Snapshot): string {
 
         <div class="field">
           <label for="cfg-apikey">API Key（留空保留现有：${snap.config.classifier.apiKeySet ? esc(snap.config.classifier.apiKeyMasked) : "未设置"}）</label>
-          <input id="cfg-apikey" type="password" value="${esc(f.apiKey)}" placeholder="${snap.config.classifier.apiKeySet ? "已保存密钥，输入新密钥可覆盖" : "AIza... 或 sk-..."}" />
+          <input id="cfg-apikey" type="password" ${formDisabledAttr} value="${esc(f.apiKey)}" placeholder="${snap.config.classifier.apiKeySet ? "已保存密钥，输入新密钥可覆盖" : "AIza... 或 sk-..."}" />
         </div>
 
         <div class="field">
           <label for="cfg-model">云端模型名（留空使用默认）</label>
-          <input id="cfg-model" type="text" value="${esc(f.model)}" placeholder="gemini-2.5-flash-lite / gpt-4o-mini" />
+          <input id="cfg-model" type="text" ${formDisabledAttr} value="${esc(f.model)}" placeholder="gemini-2.5-flash-lite / gpt-4o-mini" />
         </div>
 
         <div class="field">
           <label for="cfg-baseurl">自定义 Base URL（可选）</label>
-          <input id="cfg-baseurl" type="text" value="${esc(f.baseUrl)}" placeholder="https://api.openai.com/v1" />
+          <input id="cfg-baseurl" type="text" ${formDisabledAttr} value="${esc(f.baseUrl)}" placeholder="https://api.openai.com/v1" />
         </div>
 
         <div class="field">
           <label for="cfg-ollama-url">Ollama 地址（本地模式）</label>
-          <input id="cfg-ollama-url" type="text" value="${esc(f.ollamaUrl)}" placeholder="http://127.0.0.1:11434" />
+          <input id="cfg-ollama-url" type="text" ${formDisabledAttr} value="${esc(f.ollamaUrl)}" placeholder="http://127.0.0.1:11434" />
         </div>
 
         <div class="field">
           <label for="cfg-ollama-model">Ollama 模型</label>
-          <input id="cfg-ollama-model" type="text" value="${esc(f.ollamaModel)}" placeholder="qwen2.5:3b" />
+          <input id="cfg-ollama-model" type="text" ${formDisabledAttr} value="${esc(f.ollamaModel)}" placeholder="qwen2.5:3b" />
         </div>
 
         <div class="field">
           <label for="cfg-threshold">模式 B 置信度阈值（${f.confidenceThreshold.toFixed(2)}）</label>
-          <input id="cfg-threshold" type="range" min="0.0" max="1.0" step="0.01" value="${f.confidenceThreshold}" />
+          <input id="cfg-threshold" type="range" min="0.0" max="1.0" step="0.01" ${formDisabledAttr} value="${f.confidenceThreshold}" />
         </div>
 
         <div class="field">
           <label for="cfg-refresh">模式 A 刷新间隔步数</label>
-          <input id="cfg-refresh" type="number" min="1" max="200" value="${f.refreshIntervalSteps}" />
+          <input id="cfg-refresh" type="number" min="1" max="200" ${formDisabledAttr} value="${f.refreshIntervalSteps}" />
         </div>
 
         <div class="field">
           <label for="cfg-update-channel">GitHub 云端更新通道</label>
-          <select id="cfg-update-channel">
+          <select id="cfg-update-channel" ${formDisabledAttr}>
             <option value="auto" ${f.updateChannel === "auto" ? "selected" : ""}>auto（优先 Release，无 Release 时检查 main）</option>
             <option value="release" ${f.updateChannel === "release" ? "selected" : ""}>release（仅检查正式 Release）</option>
             <option value="main" ${f.updateChannel === "main" ? "selected" : ""}>main（直接跟踪 main 分支）</option>
@@ -892,25 +989,25 @@ function renderSettingsTab(snap: Snapshot): string {
 
       <div class="inline-checks">
         <label class="inline-check">
-          <input id="cfg-md" type="checkbox" ${f.renderUserMarkdown ? "checked" : ""} />
+          <input id="cfg-md" type="checkbox" ${formDisabledAttr} ${f.renderUserMarkdown ? "checked" : ""} />
           <span>模式 B 渲染聊天内联横幅（user_markdown）</span>
         </label>
         <label class="inline-check">
-          <input id="cfg-guard" type="checkbox" ${f.guardEnabled ? "checked" : ""} />
+          <input id="cfg-guard" type="checkbox" ${formDisabledAttr} ${f.guardEnabled ? "checked" : ""} />
           <span>启用 PreToolUse 防绕行守卫</span>
         </label>
         <label class="inline-check">
-          <input id="cfg-builtin" type="checkbox" ${f.includeBuiltin ? "checked" : ""} />
+          <input id="cfg-builtin" type="checkbox" ${formDisabledAttr} ${f.includeBuiltin ? "checked" : ""} />
           <span>列表包含 Antigravity 内置插件</span>
         </label>
         <label class="inline-check">
-          <input id="cfg-update-autocheck" type="checkbox" ${f.updateAutoCheck ? "checked" : ""} />
+          <input id="cfg-update-autocheck" type="checkbox" ${formDisabledAttr} ${f.updateAutoCheck ? "checked" : ""} />
           <span>打开面板时自动检查 GitHub 更新（6 小时缓存）</span>
         </label>
         ${
           snap.config.classifier.apiKeySet
             ? `<label class="inline-check">
-                <input id="cfg-clear-key" type="checkbox" ${f.clearApiKey ? "checked" : ""} />
+                <input id="cfg-clear-key" type="checkbox" ${formDisabledAttr} ${f.clearApiKey ? "checked" : ""} />
                 <span>清除已保存 API Key</span>
               </label>`
             : ""
@@ -1012,7 +1109,8 @@ function render(): void {
 
   const snap = state.snapshot;
   const s = snap.summary;
-  const currentVer = snap.pluginVersion || "0.2.2";
+  const currentVer = snap.pluginVersion || "0.2.3";
+  const reloadNeeded = Boolean(snap.reloadRequired && snap.diskPluginVersion);
   const u = state.updateInfo;
   const pluginFilterHtml =
     state.activeTab === "mcps" || state.activeTab === "skills"
@@ -1053,11 +1151,14 @@ function render(): void {
   else if (state.activeTab === "skills") bodyHtml = renderSkillsTab(snap);
   else bodyHtml = renderSettingsTab(snap);
 
-  const updateBadge =
-    u && u.ok
+  const updateBadge = reloadNeeded
+    ? `<span class="badge warn">待重载（磁盘 v${esc(snap.diskPluginVersion)}）</span>`
+    : u && u.ok
       ? u.updateAvailable
         ? `<span class="badge accent">新版本 v${esc(u.latestVersion)}</span>`
-        : `<span class="badge on">已是最新</span>`
+        : u.status === "ahead"
+          ? `<span class="badge warn">本地领先（v${esc(u.currentVersion)}）</span>`
+          : `<span class="badge on">已是最新</span>`
       : "";
 
   root.innerHTML = `
@@ -1249,6 +1350,12 @@ document.addEventListener("click", (ev) => {
   } else if (action === "set-tab") {
     state.activeTab = (target.dataset.tab as TabId) || "plugins";
     render();
+  } else if (action === "clear-filters") {
+    state.search = "";
+    state.statusFilter = "all";
+    if (state.activeTab === "mcps") state.mcpPluginFilter = "all";
+    else if (state.activeTab === "skills") state.skillPluginFilter = "all";
+    render();
   } else if (action === "set-filter") {
     state.statusFilter = (target.dataset.filter as StatusFilter) || "all";
     render();
@@ -1311,7 +1418,11 @@ document.addEventListener("click", (ev) => {
 });
 
 // Register handlers BEFORE connect() per MCP Apps SDK specification
-app.ontoolinput = () => {
+app.ontoolinput = (input) => {
+  const args = (input as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+  if (args && Array.isArray(args.workspace_paths)) {
+    state.workspacePaths = args.workspace_paths.map((item) => String(item));
+  }
   if (!state.snapshot) render();
 };
 app.ontoolresult = (result) => {
@@ -1320,7 +1431,7 @@ app.ontoolresult = (result) => {
     state.pendingSnapshot = result.structuredContent as Snapshot;
     return;
   }
-  applySnapshot(result.structuredContent);
+  applySnapshot(result.structuredContent, null, 0, true);
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
@@ -1334,7 +1445,7 @@ async function boot(): Promise<void> {
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    if (!state.snapshot) {
+    if (!state.snapshot && !state.hostDeliveredSnapshot) {
       await callTool("router_get_snapshot", {}, "boot");
     }
   } catch (err) {

@@ -545,13 +545,14 @@ def discover_plugins(
     gemini_config_dir: Path | None = None,
     include_self: bool = False,
     mcp_cache_root: Path | None = None,
+    lsrpc_timeout: float = 1.5,
 ) -> dict[str, Any]:
     """Discover installed plugins, preferring Language Server RPC over filesystem."""
     excluded = set(exclude_dirs or [])
     if not include_self:
         excluded.add("agy-plugin-router")
 
-    plugins = fetch_via_lsrpc(workspace_paths, mcp_cache_root=mcp_cache_root)
+    plugins = fetch_via_lsrpc(workspace_paths, timeout=lsrpc_timeout, mcp_cache_root=mcp_cache_root)
     source = "lsrpc"
     if plugins is None:
         plugins = fetch_via_filesystem(
@@ -593,7 +594,7 @@ def discover_plugins(
 
 
 def _sanitize_mcp_display_target(raw_url: str, cmd: str) -> str:
-    """Return non-sensitive display target: stripped HTTP path or executable basename only."""
+    """Return non-sensitive display target: scheme://host[:port] or executable basename only."""
     if raw_url:
         try:
             parsed = urllib.parse.urlparse(raw_url)
@@ -601,8 +602,7 @@ def _sanitize_mcp_display_target(raw_url: str, cmd: str) -> str:
                 host = parsed.hostname
                 if parsed.port:
                     host = f"{host}:{parsed.port}"
-                path = parsed.path or ""
-                return _clean_text(f"{parsed.scheme}://{host}{path}", max_chars=90)
+                return _clean_text(f"{parsed.scheme}://{host}", max_chars=90)
         except Exception:
             pass
         return "(http endpoint)"
@@ -777,6 +777,7 @@ def compute_catalog_digest(
             {
                 "id": m.get("id", m["name"]),
                 "name": m["name"],
+                "displayName": m.get("displayName", m["name"]),
                 "scope": m.get("scope", "global"),
                 "transport": m.get("transport", "stdio"),
                 "description": m.get("description", ""),
@@ -798,6 +799,7 @@ def discover_routable_targets(
     cfg: dict[str, Any] | None = None,
     gemini_config_dir: Path | None = None,
     mcp_cache_root: Path | None = None,
+    lsrpc_timeout: float = 1.5,
 ) -> dict[str, Any]:
     """Discover all routable disabled plugins AND disabled standalone MCP servers."""
     cfg_obj = cfg or {}
@@ -812,6 +814,7 @@ def discover_routable_targets(
         gemini_config_dir=gemini_config_dir,
         include_self=False,
         mcp_cache_root=mcp_cache_root,
+        lsrpc_timeout=lsrpc_timeout,
     )
     standalone_mcps = discover_standalone_mcps(
         workspace_paths=workspace_paths,
@@ -820,7 +823,7 @@ def discover_routable_targets(
     )
     disabled_mcps = [
         m for m in standalone_mcps
-        if m.get("disabled") and m["name"] not in exclude_mcps
+        if m.get("disabled") and m["name"] not in exclude_mcps and m.get("id") not in exclude_mcps
     ]
     digest = compute_catalog_digest(inv["disabled"], disabled_mcps, cfg=cfg_obj)
     return {

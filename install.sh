@@ -34,16 +34,25 @@ if [ ! -f "$SCRIPT_DIR/ui/dist/dashboard.html" ]; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required to verify plugin manifests and run agy-plugin-router" >&2
+  exit 1
+fi
+
 verify_target_identity() {
-  manifest="$1/plugin.json"
+  target="$1"
+  if [ -L "$target" ] || [ ! -d "$target" ]; then
+    return 1
+  fi
+  if [ -e "$target/.git" ]; then
+    echo "Error: refusing to overwrite a Git source checkout: $target" >&2
+    return 2
+  fi
+  manifest="$target/plugin.json"
   if [ ! -f "$manifest" ]; then
     return 1
   fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("name") == "agy-plugin-router" else 1)' "$manifest" 2>/dev/null
-    return $?
-  fi
-  grep -q '"agy-plugin-router"' "$manifest"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("name") == "agy-plugin-router" else 1)' "$manifest" 2>/dev/null
 }
 
 TARGET_PARENT=$(dirname -- "$TARGET_DIR")
@@ -57,9 +66,18 @@ if [ "$SCRIPT_DIR" = "$TARGET_CANON" ]; then
   exit 1
 fi
 
+if [ -L "$TARGET_CANON" ]; then
+  echo "Error: refusing to install over symlink target: $TARGET_CANON" >&2
+  exit 1
+fi
+
 if [ -e "$TARGET_CANON" ]; then
-  if [ ! -d "$TARGET_CANON" ] || ! verify_target_identity "$TARGET_CANON"; then
-    echo "Error: target exists and does not appear to be an agy-plugin-router installation: $TARGET_CANON" >&2
+  verify_rc=0
+  verify_target_identity "$TARGET_CANON" || verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    if [ "$verify_rc" -eq 1 ]; then
+      echo "Error: target exists and does not appear to be an agy-plugin-router installation: $TARGET_CANON" >&2
+    fi
     exit 1
   fi
 fi
@@ -71,8 +89,13 @@ MOVED_OLD=0
 INSTALLED_NEW=0
 
 cleanup_work() {
-  if [ "$MOVED_OLD" -eq 1 ] && [ "$INSTALLED_NEW" -eq 0 ] && [ -d "$BACKUP_DIR" ] && [ ! -e "$TARGET_CANON" ]; then
-    mv "$BACKUP_DIR" "$TARGET_CANON" 2>/dev/null || true
+  if [ "$MOVED_OLD" -eq 1 ] && [ "$INSTALLED_NEW" -eq 0 ] && [ -d "$BACKUP_DIR" ]; then
+    if [ ! -e "$TARGET_CANON" ] && mv "$BACKUP_DIR" "$TARGET_CANON" 2>/dev/null; then
+      :
+    else
+      echo "Error: rollback failed or target still occupied; previous version backup preserved at: $BACKUP_DIR" >&2
+      return
+    fi
   fi
   rm -rf "$WORK_DIR" 2>/dev/null || true
 }

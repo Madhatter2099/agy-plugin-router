@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
 from lib.config import (
     DEFAULT_CONFIG,
+    ConfigReadError,
     get_active_env_overrides,
     get_config_path,
     load_effective_config,
@@ -42,7 +44,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     persisted = load_persisted_config()
     cfg = load_effective_config()
     eff_mode, eff_provider = resolve_runtime_mode(cfg)
-    ws_paths = resolve_workspace_paths([args.workspace] if args.workspace else None)
+    ws_paths = resolve_workspace_paths(args.workspace or None)
     exclude_dirs = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
     exclude_mcps = set(cfg.get("excludeMcps") or [])
 
@@ -107,7 +109,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = load_effective_config()
-    ws_paths = resolve_workspace_paths([args.workspace] if args.workspace else None)
+    ws_paths = resolve_workspace_paths(args.workspace or None)
     exclude_dirs = set(cfg.get("excludeDirs") or []) | {"agy-plugin-router"}
     exclude_mcps = set(cfg.get("excludeMcps") or [])
 
@@ -154,7 +156,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     cfg = load_effective_config()
     if args.mode:
         cfg["mode"] = args.mode
-    ws_paths = resolve_workspace_paths([args.workspace] if args.workspace else None)
+    ws_paths = resolve_workspace_paths(args.workspace or None)
 
     with tempfile.TemporaryDirectory(prefix="agy_router_test_") as tmp_dir:
         payload = {
@@ -183,35 +185,46 @@ def cmd_test(args: argparse.Namespace) -> int:
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
-    if args.reset:
-        updated = update_persisted_config(lambda _old: copy.deepcopy(DEFAULT_CONFIG))
-    else:
-        def _mutate(cfg: dict) -> dict:
-            if args.mode:
-                cfg["mode"] = args.mode
-            if args.provider:
-                cfg["classifier"]["provider"] = args.provider
-            if args.api_key is not None:
-                cfg["classifier"]["apiKey"] = args.api_key
-            if args.base_url is not None:
-                cfg["classifier"]["baseUrl"] = args.base_url
-            if args.model is not None:
-                cfg["classifier"]["model"] = args.model
-            if args.ollama_url is not None:
-                cfg["classifier"]["ollamaUrl"] = args.ollama_url
-            if args.ollama_model is not None:
-                cfg["classifier"]["ollamaModel"] = args.ollama_model
-            if args.threshold is not None:
-                cfg["classifier"]["confidenceThreshold"] = args.threshold
-            if args.user_markdown is not None:
-                cfg["classifier"]["renderUserMarkdown"] = args.user_markdown == "on"
-            if args.guard is not None:
-                cfg["guard"]["enabled"] = args.guard == "on"
-            if args.refresh_steps is not None:
-                cfg["native"]["refreshIntervalSteps"] = max(1, args.refresh_steps)
-            return cfg
+    if args.threshold is not None and (not math.isfinite(args.threshold) or args.threshold < 0.0 or args.threshold > 1.0):
+        print("Error: --threshold must be a finite number between 0.0 and 1.0", file=sys.stderr)
+        return 1
 
-        updated = update_persisted_config(_mutate)
+    try:
+        if args.reset:
+            updated = update_persisted_config(
+                lambda _old: copy.deepcopy(DEFAULT_CONFIG),
+                allow_corrupt_overwrite=True,
+            )
+        else:
+            def _mutate(cfg: dict) -> dict:
+                if args.mode:
+                    cfg["mode"] = args.mode
+                if args.provider:
+                    cfg["classifier"]["provider"] = args.provider
+                if args.api_key is not None:
+                    cfg["classifier"]["apiKey"] = args.api_key
+                if args.base_url is not None:
+                    cfg["classifier"]["baseUrl"] = args.base_url
+                if args.model is not None:
+                    cfg["classifier"]["model"] = args.model
+                if args.ollama_url is not None:
+                    cfg["classifier"]["ollamaUrl"] = args.ollama_url
+                if args.ollama_model is not None:
+                    cfg["classifier"]["ollamaModel"] = args.ollama_model
+                if args.threshold is not None:
+                    cfg["classifier"]["confidenceThreshold"] = round(float(args.threshold), 2)
+                if args.user_markdown is not None:
+                    cfg["classifier"]["renderUserMarkdown"] = args.user_markdown == "on"
+                if args.guard is not None:
+                    cfg["guard"]["enabled"] = args.guard == "on"
+                if args.refresh_steps is not None:
+                    cfg["native"]["refreshIntervalSteps"] = max(1, args.refresh_steps)
+                return cfg
+
+            updated = update_persisted_config(_mutate)
+    except ConfigReadError as exc:
+        print(f"Error: {exc} (pass --reset to overwrite corrupted config)", file=sys.stderr)
+        return 1
 
     eff_cfg = load_effective_config()
     eff_mode, eff_provider = resolve_runtime_mode(eff_cfg)
@@ -247,6 +260,8 @@ def cmd_update(args: argparse.Namespace) -> int:
         if res.get("updateAvailable"):
             print(f"Update available: v{res['currentVersion']} -> v{res['latestVersion']} ({res.get('channel')})")
             print(f"URL: {res.get('htmlUrl')}")
+        elif res.get("status") == "ahead":
+            print(f"Local ahead of remote: local v{res['currentVersion']} > remote v{res.get('latestVersion')} ({res.get('channel')})")
         else:
             print(f"Up to date: v{res['currentVersion']} (latest v{res.get('latestVersion')}, source={res.get('channel')})")
     elif res.get("updated"):
@@ -262,12 +277,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Show active mode, provider, and plugin/MCP counts")
-    p_status.add_argument("--workspace", default="", help="Optional workspace path")
+    p_status.add_argument("--workspace", action="append", default=[], help="Optional workspace path (repeatable)")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_status.set_defaults(func=cmd_status)
 
     p_audit = sub.add_parser("audit", help="List installed plugins and standalone MCPs")
-    p_audit.add_argument("--workspace", default="", help="Optional workspace path")
+    p_audit.add_argument("--workspace", action="append", default=[], help="Optional workspace path (repeatable)")
     p_audit.add_argument("--include-builtin", action="store_true", help="Include built-in plugins")
     p_audit.add_argument("--routable-only", action="store_true", help="Show only non-excluded routing candidates")
     p_audit.add_argument("--json", action="store_true", help="Output JSON")
@@ -276,7 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser("test", help="Dry-run PreInvocation routing on a sample prompt")
     p_test.add_argument("prompt", help="Sample user prompt")
     p_test.add_argument("--mode", choices=["auto", "native", "classifier"], default="", help="Override mode for test")
-    p_test.add_argument("--workspace", default="", help="Optional workspace path")
+    p_test.add_argument("--workspace", action="append", default=[], help="Optional workspace path (repeatable)")
     p_test.add_argument("--json", action="store_true", help="Output JSON")
     p_test.set_defaults(func=cmd_test)
 

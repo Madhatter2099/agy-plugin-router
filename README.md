@@ -9,7 +9,7 @@
 
 ---
 
-## 一、为什么需要 Plugin Router？（Token 节省原理与实测证明）
+## 一、为什么需要 Plugin Router？（Token 节省原理与样本估算）
 
 即使 Antigravity 已开启 MCP 懒加载和 Gemini 上下文缓存，同时启用大量不常用插件仍会在每一次模型请求中持续消耗上万输入 Token。
 
@@ -18,16 +18,19 @@
 1. **输入 Token 计费范围与请求序列化顺序**（Google Gemini API 文档：[Tokens](https://ai.google.dev/gemini-api/docs/tokens)）
    - Gemini API 的 `countTokens` 与返回字段 `prompt_token_count` 统计每一次请求发送给模型的全部输入，包括：**工具声明（Tools / Function Declarations）+ 系统指令（System Instructions）+ 对话历史 + 本轮消息**。
    - 请求按固定顺序从上到下序列化：`模型配置 → 工具声明 → 系统指令 → 对话历史`。已启用插件暴露的工具和技能会在**同一会话的每一次模型调用**（包括单轮内多次工具调用循环）中重复计入上下文。
-2. **关闭插件彻底释放上下文**（Antigravity 官方插件与自定义文档）
+2. **关闭插件彻底释放上下文**（Antigravity 官方插件与规则文档：[Rules](https://antigravity.google/docs/rules/)）
    - **已关闭的插件不加载任何组件**：插件处于 `disabled` 状态时，其内置 Skills、Rules、Hooks 与 MCP Server 均不会注入模型上下文。
    - **渐进式披露仍有常驻元数据底噪**：Antigravity 启动时只注入 Skill 的 `name + description`、对 MCP 默认只注入工具名称列表（懒加载），但大型插件的**常驻元数据本身**即可达到数千至数万字符。
-   - **官方规则预算上限**：Antigravity 为全部常驻规则设立了 `20,000 tokens` 硬预算，避免静态提示词过长挤压对话空间。
-3. **控制中心 UI 隐身机制**（Antigravity MCP Apps 规范）
-   - 将工具 `_meta.ui.visibility` 设为 `["app"]` 时，该工具仅允许前端 UI 调用，**对模型完全隐藏**。`agy-plugin-router` 把全部 **9 个** 状态查询、开关、保存、演练与云端更新工具设为 `["app"]`，只暴露 1 个懒加载入口 `open_plugin_router`（`inputSchema` 仅 `324 字节`）。
+   - **官方规则预算上限**：Antigravity 为全部常驻规则设立了 `20,000 tokens` 预算（超出后可能降级为轻量指针）；关闭非必要插件可减少常驻规则与工具元数据占用。
+3. **控制中心 UI 隐身与客户端能力分流**（Antigravity 官方 [MCP Apps 文档](https://antigravity.google/docs/mcp-apps/)）
+   - 在支持 MCP App 扩展（`io.modelcontextprotocol/ui`）的 **Antigravity Desktop App（`v2.34.0+`）** 中，`_meta.ui.visibility = ["app"]` 的工具仅允许前端 UI 调用并**对模型完全隐藏**；因此 `router_ui` 把 9 个开关、配置与更新工具隐藏在前端，模型侧仅见 1 个 `open_plugin_router` 入口（`inputSchema` 仅 `324 字节`）。
+   - 鉴于官方说明 **Antigravity CLI（`agy`）会忽略 `visibility`**，服务端在 `initialize` 阶段检测客户端能力：对于未声明 UI 扩展的 CLI / 非 UI 客户端，**只下发只读的 `open_plugin_router` 入口**并拒绝所有写操作及自动更新工具（CLI 用户请直接使用 `scripts/cli.py`）。
 
-### 2. 实测对比（以 7 个常见插件的真实磁盘体积为例）
+### 2. 样本测量与成本估算（以 7 个常见插件的本地磁盘元数据为例）
 
-在启用懒加载与渐进式披露的最优条件下，同时开启下列 7 个典型插件的最小静态开销实测如下（按英文与标识符 4 字符 ≈ 1 token 换算）：
+> 说明：以下为同一台 macOS 宿主（`hub-2.40.0`）上 7 个已装插件的字符/字节样本统计（按英文与标识符 `4 字符 ≈ 1 token` 估算；实际计费 Token 随模型分词器、宿主版本与是否启用模式 B 额外分类请求而异）。
+
+在启用懒加载与渐进式披露的条件下，同时开启下列 7 个典型插件的静态元数据开销如下：
 
 | 插件目录 | 常驻 `<skills>` 元数据 | 懒加载 `<mcp_servers>` 工具数 | 磁盘全量 MCP Schema（非懒加载参考） |
 | :--- | ---: | ---: | ---: |
@@ -63,13 +66,13 @@
 
 $$\Delta T_{\text{raw}} = K \times \Delta T_{\text{base}}$$
 
-以上述模式 A（$\Delta T_{\text{base}} \approx 9{,}550\text{ tokens}$）、$K = 30$ 计算：
-- **原始输入 Token 累计节省**：$30 \times 9{,}550 \approx \mathbf{286{,}500\text{ tokens}}$。
-- **计入 Google Implicit Caching 折扣后的等效全价 Token**（Google Gemini API 文档：[Context Caching](https://ai.google.dev/gemini-api/docs/caching)）：
-  - Gemini 2.5 / 3 缓存命中读取按 `0.10x` 计费（90% 折扣），Gemini 4 按 `0.05x` 计费（95% 折扣），首次写入为 `1.0x`–`1.25x` 且存在 TTL 过期窗口（通常数分钟）。
+以上述模式 A 样本估算（$\Delta T_{\text{base}} \approx 9{,}500\text{ tokens}$）、$K = 30$ 计算：
+- **原始输入 Token 累计节省**：$30 \times 9{,}500 = \mathbf{285{,}000\text{ tokens}}$（注：若开启模式 B，需额外减去外部轻量分类模型本身的少量请求开销）。
+- **计入 Google Implicit Caching 折扣后的等效全价 Token**（参考 2026 年 Google Gemini API 文档：[Context Caching](https://ai.google.dev/gemini-api/docs/caching)，具体倍率因模型版本与实际 TTL 命中率而异）：
+  - Gemini 2.5 / 3 缓存命中读取按 `0.10x` 计费（90% 折扣），Gemini 4 按 `0.05x` 计费（95% 折扣），首次写入按全价或对应档位计费且存在 TTL 过期窗口（通常数分钟）。
   - 按 1 次冷写（`1.0x`）+ 29 次热命中计算：
-    - **Gemini 4**：$(1 + 29 \times 0.05) = 2.45\text{x}$ → 单会话净省 **≈ 23,400 等效全价输入 Token**。
-    - **Gemini 2.5 / 3**：$(1 + 29 \times 0.10) = 3.90\text{x}$ → 单会话净省 **≈ 37,200 等效全价输入 Token**。
+    - **Gemini 4**：$(1 + 29 \times 0.05) = 2.45\text{x}$ → 单会话净省 **≈ 23,275 等效全价输入 Token**。
+    - **Gemini 2.5 / 3**：$(1 + 29 \times 0.10) = 3.90\text{x}$ → 单会话净省 **≈ 37,050 等效全价输入 Token**。
     - 若中途思考或切换超过缓存 TTL 触发 3 次冷重建，等效净省可达 **45,000–60,000+ 全价输入 Token**。
 - **缓存无法替代的硬收益**：上下文缓存只减单价，不压缩窗口占用。省去近 10,000 tokens 静态基线能推迟长对话触及压缩（`/compact`），同时减少前缀变动导致的缓存失效风险。
 
@@ -122,14 +125,14 @@ flowchart TD
 
 ### 3. 侧边栏控制中心与云端一键更新（MCP App：`router_ui`）
 
-通过官方 MCP App 协议同时挂载在 **左侧主侧边栏（`global`）** 与 **右侧辅助面板 `+` 菜单（`aux_pane`）**，提供 4 个标签页与顶栏云端更新入口：
+在支持 MCP App 的 **Antigravity Desktop App（`v2.34.0+`）** 中通过官方协议挂载在 **左侧主侧边栏（`global`）** 与 **右侧辅助面板 `+` 菜单（`aux_pane`）**，提供 4 个标签页与顶栏云端更新入口（CLI / IDE 等非 UI 客户端仅暴露只读 `open_plugin_router` 文本摘要，管理操作请使用 `scripts/cli.py`）：
 
 | 标签页 / 区域 | 展示内容 | 可执行操作与底层机制 |
 | :--- | :--- | :--- |
-| **顶栏云端更新** | 当前版本徽标、发现新版本提示与更新日志 | 异步检查 GitHub 最新 Release（无 Release 时自动回退比对 `main` 分支清单，本地缓存 6 小时）；点击“一键更新”后仅向系统临时目录安全下载并执行严格域名/路径校验、`agy plugin validate --strict` 预检、原子替换与失败自动回滚，同时保留本地 `config.json` |
-| **插件管理** | 所有已装插件（含 ON/OFF、MCP 数、Skill 数） | 直接开关外部插件（调用官方 `agy plugin enable/disable <dir>`）；锁定自身与内置插件防误关；独立开关“是否纳入按需路由”；复制 `customization://<dir>` 链接 |
-| **MCP 管理** | 独立 MCP 服务 + 插件内置 MCP 服务 | 全局独立服务（`mcp_config.json`）直接调用 `agy mcp enable/disable <name>` 并支持“按需路由”开关；工作区 `.agents/mcp_config.json` 条目标注为只读展示以防误切全局配置；插件内置 MCP 按所属插件分组并可一键开关所属插件 |
-| **Skill 管理** | 插件内置 Skills + 独立散装 Skills | 插件内置 Skills 支持搜索/筛选并一键开关所属插件；独立散装 Skills（`~/.gemini/config/skills`、`~/.agents/skills`、`.agents/skills`）只读展示（Antigravity 无独立 Skill CLI 禁用命令） |
+| **顶栏云端更新** | 当前版本徽标、待重载提示、更新日志 | 面板默认打开时异步检查 GitHub 最新 Release（无 Release 时自动回退比对 `main` 分支清单并尽量锁定提交 SHA，本地缓存 6 小时）；下载归档执行 HTTPS 域名白名单、跨主机去鉴权、路径/体积/数量限制、版本绑定及入口编译校验，检测到 `agy` 时执行 `agy plugin validate --strict`，同文件系统替换并带失败自动回滚（Git 源码目录自动禁止覆盖） |
+| **插件管理** | 所有已装插件（含 ON/OFF、MCP 数、Skill 数） | 直接开关全局外部插件（调用官方 `agy plugin enable/disable <dir>`）；锁定自身、内置、非全局及未验证目录插件防误关；独立开关“是否纳入按需路由”；复制经过验证的 `customization://<dir>` 链接 |
+| **MCP 管理** | 独立 MCP 服务 + 插件内置 MCP 服务 | 全局独立服务（`mcp_config.json`）直接调用 `agy mcp enable/disable <name>` 并支持按插件或按实例开关“按需路由”；工作区 `.agents/mcp_config.json` 条目启用开关只读（防误切全局配置）；支持按所属插件或仅独立项筛选 |
+| **Skill 管理** | 插件内置 Skills + 独立散装 Skills | 插件内置 Skills 支持按所属插件筛选并一键开关所属插件；独立散装 Skills（`~/.gemini/config/skills`、`~/.agents/skills`、`.agents/skills`）只读展示（Antigravity 无独立 Skill CLI 禁用命令） |
 | **路由配置与测试** | 模式 A/B 参数配置、更新通道与提示词演练器 | 可视化切换模式、分类后端与 GitHub 更新通道、填/清 API Key（脱敏展示、`0600` 存储，且**环境变量不会意外写入持久化文件**）、调阈值（`0.01` 精度）与守卫开关，并即时运行 `PreInvocation` 演练查看输出 JSON |
 
 ---
@@ -291,13 +294,13 @@ python3 "$CLI" configure --reset
 
 ### 隐私与安全边界
 - **不直接写入宿主配置**：所有插件与 MCP 开关均通过官方 `agy plugin` / `agy mcp` CLI 执行，绝不手工改写 `~/.gemini/config/config.json`。
-- **最小数据外发**：模式 A 全程仅访问本机进程；模式 B 仅向用户自配置的分类后端发送**最新一条用户消息**与**已关闭插件/独立 MCP 的脱敏元数据**（插件名、简介、技能/工具摘要；独立 MCP **绝不外发原始连接 URL 查询串或本地启动参数 `args`**，仅包含名称、可选 `description`/`displayName`、传输类型与缓存工具摘要），不传输项目源码、历史对话或密钥文件。
-- **更新安全校验**：检查或应用云端更新仅在面板主动触发或点击按钮时访问 GitHub，强制 HTTPS 与官方域名白名单（防重定向劫持），解压时拦截路径穿越与符号链接，先写入临时目录执行 `agy plugin validate --strict`，通过后再原子替换目标目录。
+- **最小数据外发**：模式 A 全程仅访问本机进程；模式 B 仅向用户自配置的分类后端发送**最新一条用户消息**与**已关闭插件/独立 MCP 的脱敏元数据**（插件名、简介、技能/工具摘要；独立 MCP **绝不外发原始连接 URL 路径/查询串或本地启动参数 `args`**，仅包含脱敏标识、可选 `description`/`displayName`、传输类型与缓存工具摘要），不传输项目源码、历史对话或密钥文件。
+- **GitHub 更新与配置安全**：在面板开启时（默认开启 `autoCheckOnOpen`）会按 6 小时缓存周期访问 GitHub 检查版本（私有仓库可复用 `GITHUB_TOKEN` / `GH_TOKEN` / 本机 `gh auth token`）；下载过程强制 HTTPS 白名单、跨站去鉴权与压缩包体积/成员数量上限；配置文件以 `0600` 权限写入，若现有 `config.json` 损坏则拒绝覆写以防意外丢配置（需恢复时使用 `configure --reset`）。
 - **Fail-open 容错**：任意 Hook 进程内异常均自动放行（`{}` / `{"decision": "allow"}`），不阻塞正常工作流。
 
 ### 常见问题（FAQ）
 1. **安装后左侧边栏没有立即看到 `Plugin Router` 图标怎么办？**
-   检查右侧辅助面板 `+` 菜单，或在对话中让我调用 `open_plugin_router`；若首次新增 MCP App 入口尚未挂入左侧主栏，重启一次 Antigravity 即可刷新。
+   侧边栏与 `+` 面板仅在 **Antigravity Desktop App（`v2.34.0+`）** 中支持；CLI（`agy`）无 GUI 面板并仅接收只读 `open_plugin_router` 入口。若桌面版首次新增入口尚未挂入左侧主栏，重启一次 Antigravity 即可刷新。
 2. **本机开了代理软件（Clash / Surge）会影响本地扫描或 Ollama 吗？**
    不会。插件对 `ANTIGRAVITY_LS_ADDRESS` 与 `localhost` / `127.0.0.1` / `::1` 地址强制绕过系统代理直连。
 3. **为什么独立散装 Skill 在 UI 里只能查看不能直接点开关？**
@@ -311,8 +314,8 @@ python3 "$CLI" configure --reset
 # 运行全部单元测试、Hook 集成测试与 MCP App Stdio 端到端测试
 python3 -m unittest discover -s tests -v
 
-# 如修改了 ui/src/ 前端源码，重新打包单文件 HTML（需 Node.js）
-npm --prefix ui install
+# 如修改了 ui/src/ 前端源码，需 Node.js >= 20 重新打包单文件 HTML
+npm --prefix ui ci
 npm --prefix ui run build
 
 # 使用 Antigravity 官方严格校验器检查插件包
@@ -325,14 +328,14 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-plugin-router
 
 ```text
 agy-plugin-router/
-├── plugin.json                 # 插件元数据清单 (v0.2.2)
+├── plugin.json                 # 插件元数据清单 (v0.2.3)
 ├── hooks.json                  # SessionStart / PreInvocation / PreToolUse 声明
 ├── mcp_config.json             # 注册轻量 MCP App 控制中心 (router_ui)
-├── install.sh / uninstall.sh   # 全局与项目级安装卸载脚本
+├── install.sh / uninstall.sh   # 全局与项目级安装卸载脚本（含 .git 源码保护）
 ├── assets/logo.svg             # 插件图标
 ├── rules/AGENTS.md             # 通用防静默绕行协议
 ├── skills/plugin-router/       # 插件审计、控制中心入口与配置技能
-├── lib/                        # config / inventory / controls / classifier / guard / state
+├── lib/                        # config / inventory / controls / classifier / guard / state / updater
 ├── scripts/                    # session_start / pre_invocation / pre_tool_use / mcp_server / cli
 ├── ui/                         # MCP App 前端源码与预构建产物 (ui/dist/dashboard.html)
 └── tests/test_router.py        # 单元测试、Hook 与 MCP App 集成测试

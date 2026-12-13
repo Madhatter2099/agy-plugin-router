@@ -28,20 +28,27 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-verify_target_identity() {
-  manifest="$1/plugin.json"
-  if [ ! -f "$manifest" ]; then
-    return 1
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("name") == "agy-plugin-router" else 1)' "$manifest" 2>/dev/null
-    return $?
-  fi
-  grep -q '"agy-plugin-router"' "$manifest"
-}
+if [ -L "$TARGET_DIR" ]; then
+  echo "Error: refusing to remove symlink target: $TARGET_DIR" >&2
+  exit 1
+fi
+
+if [ -e "$TARGET_DIR" ] && [ ! -d "$TARGET_DIR" ]; then
+  echo "Error: target is not a directory: $TARGET_DIR" >&2
+  exit 1
+fi
 
 if [ -d "$TARGET_DIR" ]; then
-  if ! verify_target_identity "$TARGET_DIR"; then
+  if [ -e "$TARGET_DIR/.git" ]; then
+    echo "Error: refusing to remove a Git source checkout: $TARGET_DIR" >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required to verify target plugin.json before removal" >&2
+    exit 1
+  fi
+  manifest="$TARGET_DIR/plugin.json"
+  if [ ! -f "$manifest" ] || ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("name") == "agy-plugin-router" else 1)' "$manifest" 2>/dev/null; then
     echo "Error: refusing to remove directory that is not agy-plugin-router: $TARGET_DIR" >&2
     exit 1
   fi

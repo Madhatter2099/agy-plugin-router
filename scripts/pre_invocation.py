@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import uuid
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -22,14 +23,22 @@ HOOK_BUDGET_SEC = 5.2
 
 def _snapshot_plugins(disabled_plugins: list[dict]) -> list[dict]:
     return [
-        {"dir": p["dir"], "displayName": p["displayName"]}
+        {
+            "dir": p["dir"],
+            "dirVerified": bool(p.get("dirVerified", False)),
+            "displayName": p["displayName"],
+        }
         for p in disabled_plugins
     ]
 
 
 def _snapshot_mcps(disabled_mcps: list[dict]) -> list[dict]:
     return [
-        {"name": m["name"], "scope": m.get("scope", "global")}
+        {
+            "id": m.get("id", m["name"]),
+            "name": m["name"],
+            "scope": m.get("scope", "global"),
+        }
         for m in disabled_mcps
     ]
 
@@ -90,8 +99,9 @@ def _build_classifier_step(matches: list[dict], render_markdown: bool) -> dict:
 
 
 def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, dict]:
-    """Execute PreInvocation routing without holding state file lock over network I/O."""
+    """Execute PreInvocation routing with unified monotonic deadline and turnId guard."""
     hook_started = time.monotonic()
+    deadline = hook_started + HOOK_BUDGET_SEC
     cfg = cfg or load_effective_config()
     invocation_num = _safe_int(payload.get("invocationNum", 0), 0)
     if invocation_num != 0:
@@ -102,7 +112,8 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
     classifier_cfg = cfg.get("classifier", {}) if isinstance(cfg.get("classifier"), dict) else {}
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
 
-    targets = discover_routable_targets(workspace_paths=ws_paths, cfg=cfg)
+    lsrpc_budget = min(1.2, max(0.3, deadline - time.monotonic() - 1.5))
+    targets = discover_routable_targets(workspace_paths=ws_paths, cfg=cfg, lsrpc_timeout=lsrpc_budget)
     disabled_plugins = targets["disabledPlugins"]
     disabled_mcps = targets["disabledMcps"]
     catalog_digest = targets["catalogDigest"]
@@ -111,8 +122,10 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
     initial_steps = _safe_int(payload.get("initialNumSteps", 0), 0)
     state_path = get_state_path(payload)
     refresh_interval = max(1, _safe_int(native_cfg.get("refreshIntervalSteps", 20), 20))
+    turn_id = f"{initial_steps}:{uuid.uuid4().hex[:8]}"
 
-    with locked_state(state_path) as state:
+    lock1_budget = min(0.8, max(0.2, deadline - time.monotonic() - 0.5))
+    with locked_state(state_path, lock_timeout_sec=lock1_budget) as state:
         conv = get_conv_state(state, conv_id)
         already_injected = bool(conv.get("initialCatalogInjected", False))
         last_refresh = _safe_int(conv.get("lastRefreshStep", 0), 0)
@@ -124,6 +137,7 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
         conv["disabledMcpSnapshot"] = _snapshot_mcps(disabled_mcps)
         conv["lastObservedStep"] = initial_steps
         conv["activeTurn"] = {
+            "turnId": turn_id,
             "turnStartStep": initial_steps,
             "mode": mode,
             "effectiveTurnMode": mode,
@@ -191,21 +205,43 @@ def run_pre_invocation(payload: dict, cfg: dict | None = None) -> tuple[dict, di
                 },
             )
 
-    # Mode B: Execute external/local network request OUTSIDE the state file lock
-    elapsed = time.monotonic() - hook_started
-    remaining_budget = max(0.3, HOOK_BUDGET_SEC - elapsed - 0.5)
+    # Mode B: Execute external/local network request OUTSIDE the state file lock under remaining budget
+    remaining_budget = deadline - time.monotonic() - 0.5
     user_input = str(payload.get("lastUserInput") or "")
-    res = classify_intent(
-        user_input,
-        disabled_plugins,
-        cfg,
-        disabled_mcps=disabled_mcps,
-        timeout_override=remaining_budget,
-    )
+    if remaining_budget < 0.35:
+        res = {
+            "ok": False,
+            "errorType": "budget_exhausted",
+            "error": "Hook time budget exhausted before classifier request",
+            "matched": [],
+            "provider": provider,
+            "model": "",
+            "latencyMs": 0,
+        }
+    else:
+        res = classify_intent(
+            user_input,
+            disabled_plugins,
+            cfg,
+            disabled_mcps=disabled_mcps,
+            timeout_override=remaining_budget,
+        )
 
-    with locked_state(state_path) as state:
+    lock2_budget = min(0.8, max(0.2, deadline - time.monotonic()))
+    with locked_state(state_path, lock_timeout_sec=lock2_budget) as state:
         conv = get_conv_state(state, conv_id)
         active_turn = conv.setdefault("activeTurn", {})
+        if active_turn.get("turnId") != turn_id:
+            return (
+                {},
+                {
+                    "mode": mode,
+                    "provider": res.get("provider", provider),
+                    "staleTurnDiscarded": True,
+                    "latencyMs": res.get("latencyMs", 0),
+                },
+            )
+
         if res.get("ok") and res.get("matched"):
             active_turn["matched"] = res["matched"]
             conv["lastEffectiveMode"] = "classifier"

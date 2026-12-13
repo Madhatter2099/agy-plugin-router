@@ -63,6 +63,12 @@ def _is_potential_bypass_tool(tool_name: str, args: dict[str, Any]) -> bool:
     return False
 
 
+def _format_plugin_ref(p_dir: str, display: str, dir_verified: bool) -> str:
+    if dir_verified and p_dir:
+        return f"[{display}](customization://{p_dir})"
+    return f"插件 {display}（请在 Plugin Router 面板确认并开启）"
+
+
 def _format_match_target(m: dict[str, Any]) -> str:
     if m.get("kind") == "mcp" or (not m.get("dir") and m.get("name")):
         m_name = str(m.get("name") or m.get("displayName") or "")
@@ -72,9 +78,7 @@ def _format_match_target(m: dict[str, Any]) -> str:
         return f"独立 MCP `{m_name}`（可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启）"
     p_dir = str(m.get("dir") or "")
     display = str(m.get("displayName") or p_dir)
-    if not m.get("dirVerified", True):
-        return f"插件 {display}（请在 Plugin Router 面板确认并开启）"
-    return f"[{display}](customization://{p_dir})"
+    return _format_plugin_ref(p_dir, display, bool(m.get("dirVerified", False)))
 
 
 def _format_links(matches: list[dict[str, Any]]) -> str:
@@ -145,21 +149,22 @@ def evaluate_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                 for item in conv.get("disabledSnapshot", [])
                 if isinstance(item, dict) and item.get("dir")
             }
-            disabled_mcps = {
-                str(item.get("name")): item
-                for item in conv.get("disabledMcpSnapshot", [])
-                if isinstance(item, dict) and item.get("name")
-            }
-            if cmd and (disabled_plugins or disabled_mcps):
+            disabled_mcps_by_name: dict[str, list[dict[str, Any]]] = {}
+            for item in conv.get("disabledMcpSnapshot", []):
+                if isinstance(item, dict) and item.get("name"):
+                    disabled_mcps_by_name.setdefault(str(item["name"]), []).append(item)
+            if cmd and (disabled_plugins or disabled_mcps_by_name):
                 for rule in WORKAROUND_RULES:
                     p_dir = rule["pluginDir"]
                     if p_dir in disabled_plugins and rule["pattern"].search(cmd):
-                        display = disabled_plugins[p_dir].get("displayName") or rule["displayName"]
+                        p_obj = disabled_plugins[p_dir]
+                        display = str(p_obj.get("displayName") or rule["displayName"])
+                        ref = _format_plugin_ref(p_dir, display, bool(p_obj.get("dirVerified", False)))
                         return {
                             "decision": "ask",
                             "reason": (
                                 f"Plugin Router 拦截：{rule['message']}"
-                                f" 请前往 [{display}](customization://{p_dir}) 开启后再重试，或手动允许本次命令。"
+                                f" 请确认并开启 {ref} 后再重试，或手动允许本次命令。"
                             ),
                         }
                 for custom in guard_cfg.get("customRules", []):
@@ -176,17 +181,24 @@ def evaluate_pre_tool_use(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[
                     except re.error:
                         continue
                     if p_dir and p_dir in disabled_plugins:
-                        display = disabled_plugins[p_dir].get("displayName") or p_dir
+                        p_obj = disabled_plugins[p_dir]
+                        display = str(p_obj.get("displayName") or p_dir)
                         msg = str(custom.get("message") or f"检测到适用关闭插件 {display} 的绕行命令。")
+                        ref = _format_plugin_ref(p_dir, display, bool(p_obj.get("dirVerified", False)))
                         return {
                             "decision": "ask",
-                            "reason": f"Plugin Router 拦截：{msg} 链接：[{display}](customization://{p_dir})",
+                            "reason": f"Plugin Router 拦截：{msg} 入口：{ref}",
                         }
-                    if m_name and m_name in disabled_mcps:
+                    if m_name and m_name in disabled_mcps_by_name:
+                        entries = disabled_mcps_by_name[m_name]
                         msg = str(custom.get("message") or f"检测到适用独立 MCP `{m_name}` 的绕行命令。")
+                        if all(e.get("scope") == "workspace" for e in entries):
+                            hint = "请在项目 `.agents/mcp_config.json` 中开启。"
+                        else:
+                            hint = f"可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启。"
                         return {
                             "decision": "ask",
-                            "reason": f"Plugin Router 拦截：{msg} 可在 Plugin Router 面板或 `agy mcp enable {m_name}` 开启。",
+                            "reason": f"Plugin Router 拦截：{msg} {hint}",
                         }
 
     return {"decision": "allow"}

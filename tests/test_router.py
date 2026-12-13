@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +22,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from lib import PLUGIN_VERSION
 from lib.classifier import classify_intent
-from lib.config import load_effective_config, load_persisted_config
+from lib.config import ConfigReadError, load_effective_config, load_persisted_config, update_persisted_config
+from lib.guard import evaluate_pre_tool_use
 from lib.controls import (
     collect_dashboard_snapshot,
     resolve_workspace_paths,
@@ -68,7 +71,12 @@ def _isolated_env(extra: dict[str, str] | None = None, home_dir: str | None = No
     return env
 
 
-def _build_plugin_tar_gz(version: str, extra_evil_member: str = "") -> bytes:
+def _build_plugin_tar_gz(
+    version: str,
+    extra_evil_member: str = "",
+    mismatch_lib_version: str = "",
+    oversized_bytes: int = 0,
+) -> bytes:
     """Create a valid minimal agy-plugin-router tar.gz archive in memory."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -83,12 +91,25 @@ def _build_plugin_tar_gz(version: str, extra_evil_member: str = "") -> bytes:
         _add_bytes("plugin.json", json.dumps(manifest).encode("utf-8"))
         for fname in ("hooks.json", "mcp_config.json", "README.md", "LICENSE"):
             _add_bytes(fname, (REPO_ROOT / fname).read_bytes())
+        target_lib_ver = mismatch_lib_version or version
         for dname in ("assets", "rules", "skills", "lib", "scripts"):
             dpath = REPO_ROOT / dname
             for f in sorted(dpath.rglob("*")):
                 if f.is_file() and "__pycache__" not in f.parts and not f.name.endswith(".pyc"):
-                    _add_bytes(str(f.relative_to(REPO_ROOT)), f.read_bytes())
+                    rel = str(f.relative_to(REPO_ROOT))
+                    data = f.read_bytes()
+                    if rel == "lib/__init__.py":
+                        patched = re.sub(
+                            r'PLUGIN_VERSION\s*=\s*["\'][^"\']+["\']',
+                            f'PLUGIN_VERSION = "{target_lib_ver}"',
+                            data.decode("utf-8"),
+                        )
+                        data = patched.encode("utf-8")
+                    _add_bytes(rel, data)
         _add_bytes("ui/dist/dashboard.html", (REPO_ROOT / "ui" / "dist" / "dashboard.html").read_bytes())
+
+        if oversized_bytes > 0:
+            _add_bytes("assets/oversized.bin", b"A" * oversized_bytes)
 
         if extra_evil_member:
             evil_data = b"pwned"
@@ -1153,7 +1174,15 @@ class RouterTests(unittest.TestCase):
                 home_dir=tmp,
             )
             requests = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "9999-01-01"}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "9999-01-01",
+                        "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                    },
+                },
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://plugin-router/dashboard.html"}},
@@ -1201,8 +1230,19 @@ class RouterTests(unittest.TestCase):
             self.assertIn("plugin-filter-select", res_read["text"])
             self.assertIn("mcpPluginFilter", res_read["text"])
             self.assertIn("skillPluginFilter", res_read["text"])
+            self.assertIn("lastAppliedSeq", res_read["text"])
+            self.assertIn("clear-filters", res_read["text"])
             self.assertIn('step="0.01"', res_read["text"])
             self.assertNotIn("bundle not found", res_read["text"])
+
+            open_sc = by_id[4]["result"]["structuredContent"]
+            self.assertTrue(open_sc["clientSupportsUi"])
+            self.assertEqual(open_sc["pluginVersion"], PLUGIN_VERSION)
+            self.assertEqual(open_sc["diskPluginVersion"], PLUGIN_VERSION)
+            self.assertFalse(open_sc["reloadRequired"])
+            open_txt = by_id[4]["result"]["content"][0]["text"]
+            self.assertIn(f"v{PLUGIN_VERSION}", open_txt)
+            self.assertIn("| UI)", open_txt)
 
             self.assertIn("my-mcp", by_id[5]["result"]["structuredContent"]["config"]["excludeMcps"])
             self.assertEqual(by_id[6]["error"]["code"], -32602)
@@ -1254,6 +1294,443 @@ class RouterTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual((target / "sentinel.txt").read_text(encoding="utf-8"), "KEEP_ME")
+
+    def test_mcp_server_non_ui_capability_gating_and_strict_jsonrpc(self) -> None:
+        def lsrpc_handler(path, headers, body, method):
+            return (200, {"plugins": _sample_lsrpc_plugins()})
+
+        with _MockServer(lsrpc_handler) as lsrpc_srv, tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "agy-plugin-router"
+            env = _isolated_env(
+                {
+                    "AGY_ROUTER_DATA_DIR": str(data_dir),
+                    "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{lsrpc_srv.port}",
+                    "ANTIGRAVITY_CSRF_TOKEN": "tok",
+                },
+                home_dir=tmp,
+            )
+
+            non_ui_reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "open_plugin_router", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "router_save_config", "arguments": {"mode": "native"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "router_apply_update", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "router_toggle_plugin", "arguments": {"plugin_dir": "cua-driver", "enabled": True}}},
+                {"jsonrpc": "2.0", "id": True, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "open_plugin_router", "arguments": None}},
+            ]
+            proc1 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "mcp_server.py")],
+                input="\n".join(json.dumps(r) for r in non_ui_reqs) + "\n",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            resps1 = [json.loads(line) for line in proc1.stdout.splitlines() if line.strip()]
+            by_id1 = {item["id"]: item for item in resps1 if item.get("id") is not None and not isinstance(item.get("id"), bool)}
+
+            tools = by_id1[2]["result"]["tools"]
+            self.assertEqual([t["name"] for t in tools], ["open_plugin_router"])
+            self.assertFalse(by_id1[3]["result"].get("isError", False))
+            open_sc = by_id1[3]["result"]["structuredContent"]
+            self.assertEqual(open_sc["pluginVersion"], PLUGIN_VERSION)
+            self.assertFalse(open_sc["clientSupportsUi"])
+            open_txt1 = by_id1[3]["result"]["content"][0]["text"]
+            self.assertIn("| CLI-only)", open_txt1)
+            self.assertIn("Non-UI MCP client detected", open_txt1)
+            self.assertEqual(by_id1[4]["error"]["code"], -32602)
+            self.assertEqual(by_id1[5]["error"]["code"], -32602)
+            self.assertEqual(by_id1[6]["error"]["code"], -32602)
+            self.assertEqual(by_id1[8]["error"]["code"], -32602)
+            bad_id_resp = next(r for r in resps1 if r.get("error", {}).get("code") == -32600)
+            self.assertIsNone(bad_id_resp["id"])
+
+            # UI session enforces clear_api_key contradiction and protects corrupt config.json
+            data_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = data_dir / "config.json"
+            cfg_path.write_text("{corrupt-json", encoding="utf-8")
+            ui_reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"extensions": {"com.google.antigravity/ui": {}}},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "router_save_config", "arguments": {"clear_api_key": True, "api_key": "x"}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "router_save_config", "arguments": {"mode": "classifier"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "router_save_config", "arguments": {"reset": True}}},
+            ]
+            proc2 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "mcp_server.py")],
+                input="\n".join(json.dumps(r) for r in ui_reqs) + "\n",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            by_id2 = {item["id"]: item for item in (json.loads(line) for line in proc2.stdout.splitlines() if line.strip()) if item.get("id") is not None}
+            self.assertEqual(by_id2[2]["error"]["code"], -32602)
+            self.assertTrue(by_id2[3]["result"]["isError"])
+            self.assertFalse(by_id2[4]["result"].get("isError", False))
+            self.assertEqual(load_persisted_config(cfg_path)["mode"], "auto")
+
+    def test_install_and_uninstall_refuse_git_repos_and_allow_project_plugin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '{\"findings\": []}'\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            env = _isolated_env(home_dir=tmp)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            git_target = root / ".gemini" / "config" / "plugins" / "agy-plugin-router"
+            git_target.mkdir(parents=True)
+            (git_target / ".git").mkdir()
+            (git_target / "plugin.json").write_text(json.dumps({"name": "agy-plugin-router", "version": "0.2.3"}), encoding="utf-8")
+            (git_target / "keep.txt").write_text("SAFE", encoding="utf-8")
+            ins_git = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh"), "--global"],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertNotEqual(ins_git.returncode, 0)
+            self.assertEqual((git_target / "keep.txt").read_text(encoding="utf-8"), "SAFE")
+
+            un_git = subprocess.run(
+                ["sh", str(REPO_ROOT / "uninstall.sh"), "--global"],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertNotEqual(un_git.returncode, 0)
+            self.assertEqual((git_target / "keep.txt").read_text(encoding="utf-8"), "SAFE")
+
+            # Installing into a git repo via --project places files under .agents/plugins/agy-plugin-router
+            proj_git = root / "proj_git"
+            proj_git.mkdir()
+            (proj_git / ".git").mkdir()
+            ins_proj = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh"), "--project", str(proj_git)],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(ins_proj.returncode, 0, ins_proj.stderr)
+            installed_proj = proj_git / ".agents" / "plugins" / "agy-plugin-router"
+            self.assertTrue((installed_proj / "plugin.json").is_file())
+            un_proj = subprocess.run(
+                ["sh", str(REPO_ROOT / "uninstall.sh"), "--project", str(proj_git)],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(un_proj.returncode, 0, un_proj.stderr)
+            self.assertFalse(installed_proj.exists())
+
+    def test_guard_suppresses_unverified_dir_and_stale_turn_discarded(self) -> None:
+        from scripts.pre_invocation import run_pre_invocation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "scratch" / ".agy_plugin_router_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1. guard suppresses customization:// link when dirVerified is False
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "conversations": {
+                            "c1": {
+                                "disabledSnapshot": [
+                                    {"dir": "alias-dir", "displayName": "Alias Plugin", "dirVerified": False},
+                                    {"dir": "cua-driver", "displayName": "CUA Driver", "dirVerified": False},
+                                ],
+                                "disabledMcpSnapshot": [],
+                                "activeTurn": {
+                                    "turnId": "1:abc",
+                                    "turnStartStep": 1,
+                                    "mode": "classifier",
+                                    "effectiveTurnMode": "classifier",
+                                    "matched": [{"kind": "plugin", "dir": "alias-dir", "displayName": "Alias Plugin", "dirVerified": False}],
+                                    "asked": False,
+                                    "guardPrompted": False,
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            guard_res1 = evaluate_pre_tool_use(
+                {
+                    "conversationId": "c1",
+                    "artifactDirectoryPath": str(root),
+                    "stepIdx": 1,
+                    "toolCall": {"name": "search_web", "args": {"query": "test"}},
+                },
+                cfg={"guard": {"enabled": True}},
+            )
+            self.assertEqual(guard_res1["decision"], "ask")
+            self.assertNotIn("customization://alias-dir", guard_res1["reason"])
+            self.assertIn("Alias Plugin", guard_res1["reason"])
+
+            guard_res2 = evaluate_pre_tool_use(
+                {
+                    "conversationId": "c1",
+                    "artifactDirectoryPath": str(root),
+                    "stepIdx": 2,
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "osascript -e 'tell application \"System Events\" to click'"},
+                    },
+                },
+                cfg={"guard": {"enabled": True}},
+            )
+            self.assertEqual(guard_res2["decision"], "ask")
+            self.assertNotIn("customization://cua-driver", guard_res2["reason"])
+
+            # 2. classifier rejects ambiguous bare name, conflicting kind, and string confidence
+            cls_responses = iter(
+                [
+                    {"matched": [{"id": "shared-tool", "confidence": 0.9, "reason": "ambiguous bare name"}]},
+                    {"matched": [{"id": "mcp:mcp-1", "kind": "plugin", "confidence": 0.9, "reason": "conflicting kind"}]},
+                    {"matched": [{"id": "plugin:shared-tool", "confidence": "0.95", "reason": "string confidence"}]},
+                ]
+            )
+
+            def cls_edge_handler(path, headers, body, method):
+                payload_obj = next(cls_responses)
+                return (200, {"choices": [{"message": {"content": json.dumps(payload_obj)}}]})
+
+            with _MockServer(cls_edge_handler) as cls_edge_srv:
+                edge_cfg = {
+                    "mode": "classifier",
+                    "classifier": {
+                        "provider": "openai",
+                        "apiKey": "k",
+                        "baseUrl": f"http://127.0.0.1:{cls_edge_srv.port}/v1/chat/completions",
+                    },
+                }
+                d_plugins = [{"dir": "shared-tool", "name": "shared-tool", "displayName": "Shared Plugin", "description": "Plugin", "skills": [], "mcps": []}]
+                d_mcps = [{"id": "mcp-1", "name": "shared-tool", "displayName": "Shared MCP", "description": "MCP", "scope": "global"}]
+
+                res_amb = classify_intent("Run SQL and inspect", d_plugins, edge_cfg, disabled_mcps=d_mcps)
+                self.assertTrue(res_amb["ok"])
+                self.assertEqual(res_amb["matched"], [])
+
+                res_conflict = classify_intent("Run SQL and inspect", d_plugins, edge_cfg, disabled_mcps=d_mcps)
+                self.assertFalse(res_conflict["ok"])
+                self.assertEqual(res_conflict["errorType"], "invalid_schema")
+
+                res_str = classify_intent("Run SQL and inspect", d_plugins, edge_cfg, disabled_mcps=d_mcps)
+                self.assertFalse(res_str["ok"])
+                self.assertEqual(res_str["errorType"], "invalid_schema")
+
+            # 3. AGY_ROUTER_WORKSPACES with multiple file:// URIs & digest MCP displayName change
+            old_ws = os.environ.get("AGY_ROUTER_WORKSPACES")
+            try:
+                os.environ["AGY_ROUTER_WORKSPACES"] = "file:///tmp/one:file:///tmp/two"
+                self.assertEqual(resolve_workspace_paths(), ["file:///tmp/one", "file:///tmp/two"])
+            finally:
+                if old_ws is None:
+                    os.environ.pop("AGY_ROUTER_WORKSPACES", None)
+                else:
+                    os.environ["AGY_ROUTER_WORKSPACES"] = old_ws
+
+            d1 = compute_catalog_digest([], disabled_mcps=[{"name": "srv", "displayName": "Alpha", "description": "d", "scope": "global"}])
+            d2 = compute_catalog_digest([], disabled_mcps=[{"name": "srv", "displayName": "Beta", "description": "d", "scope": "global"}])
+            self.assertNotEqual(d1, d2)
+
+            # 4. Overlapping slow classifier turn discards stale turnId result
+            in_flight = threading.Event()
+            turn2_done = threading.Event()
+
+            def lsrpc_handler(path, headers, body, method):
+                return (200, {"plugins": _sample_lsrpc_plugins()})
+
+            def slow_cls_handler(path, headers, body, method):
+                in_flight.set()
+                turn2_done.wait(timeout=4.0)
+                return (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {"matched": [{"kind": "plugin", "dir": "cua-driver", "confidence": 0.95, "reason": "desktop"}]}
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            with _MockServer(lsrpc_handler) as lsrpc_srv, _MockServer(slow_cls_handler) as cls_srv:
+                old_env = {
+                    k: os.environ.get(k)
+                    for k in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "AGY_ROUTER_DATA_DIR", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+                }
+                try:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{lsrpc_srv.port}"
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok"
+                    os.environ["AGY_ROUTER_DATA_DIR"] = str(root / "data_dir")
+                    for pvar in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                        os.environ.pop(pvar, None)
+                    conv_dir = root / "data_dir"
+                    conv_dir.mkdir(parents=True, exist_ok=True)
+                    cfg_slow = {
+                        "mode": "classifier",
+                        "native": {"refreshIntervalSteps": 20},
+                        "classifier": {
+                            "provider": "openai",
+                            "apiKey": "test-key",
+                            "baseUrl": f"http://127.0.0.1:{cls_srv.port}/v1/chat/completions",
+                            "confidenceThreshold": 0.65,
+                            "timeoutSec": 4.0,
+                        },
+                        "excludePlugins": ["agy-plugin-router"],
+                        "excludeMcps": [],
+                    }
+                    result_box: dict = {}
+
+                    def _worker():
+                        result_box["out"], result_box["meta"] = run_pre_invocation(
+                            {"conversationId": "overlap-conv", "initialNumSteps": 1, "lastUserInput": "Inspect open desktop window"},
+                            cfg=cfg_slow,
+                        )
+
+                    t = threading.Thread(target=_worker)
+                    t.start()
+                    try:
+                        self.assertTrue(in_flight.wait(timeout=3.0))
+                        run_pre_invocation(
+                            {"conversationId": "overlap-conv", "initialNumSteps": 2, "lastUserInput": "Quick native check"},
+                            cfg={"mode": "native", "native": {"refreshIntervalSteps": 20}, "excludePlugins": ["agy-plugin-router"], "excludeMcps": []},
+                        )
+                    finally:
+                        turn2_done.set()
+                        t.join(timeout=5.0)
+                    self.assertEqual(result_box["out"], {})
+                    self.assertTrue(result_box["meta"].get("staleTurnDiscarded"))
+                finally:
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+    def test_updater_bomb_version_binding_and_token_isolation(self) -> None:
+        self.assertEqual(compare_versions("0.3.0-beta.10", "0.3.0-beta.2"), 1)
+        self.assertEqual(compare_versions("0.3.0", "0.3.0-beta.10"), 1)
+
+        seen_auth: list[str] = []
+        blobs = {
+            "/tarballs/oversized.tar.gz": _build_plugin_tar_gz("0.9.9", oversized_bytes=10 * 1024 * 1024 + 64),
+            "/tarballs/mismatch.tar.gz": _build_plugin_tar_gz("0.9.9", mismatch_lib_version="0.8.0"),
+            "/tarballs/good.tar.gz": _build_plugin_tar_gz("0.9.9"),
+        }
+        active_tarball = {"path": "/tarballs/good.tar.gz"}
+
+        def gh_handler(path, headers, body, method):
+            if headers.get("authorization"):
+                seen_auth.append(headers["authorization"])
+            if path.endswith("/releases/latest"):
+                return (
+                    200,
+                    {
+                        "tag_name": "v0.9.9",
+                        "name": "v0.9.9",
+                        "body": "Test release",
+                        "html_url": "https://github.com/Ni0kk-BOT2099/agy-plugin-router/releases",
+                        "tarball_url": f"http://127.0.0.1:{port_box['port']}{active_tarball['path']}",
+                    },
+                )
+            if path in blobs:
+                return (200, blobs[path], "application/gzip")
+            return (404, {})
+
+        port_box: dict[str, int] = {}
+        with _MockServer(gh_handler) as srv, tempfile.TemporaryDirectory() as tmp:
+            port_box["port"] = srv.port
+            root = Path(tmp)
+            base_url = f"http://127.0.0.1:{srv.port}"
+            cache_file = root / "update_cache.json"
+            installed_dir = root / "agy-plugin-router"
+            installed_dir.mkdir()
+            (installed_dir / "plugin.json").write_text(json.dumps({"name": "agy-plugin-router", "version": "0.2.3"}), encoding="utf-8")
+
+            old_tokens = {k: os.environ.get(k) for k in ("AGY_ROUTER_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")}
+            try:
+                os.environ["AGY_ROUTER_GITHUB_TOKEN"] = "secret-test-token"
+                os.environ["GITHUB_TOKEN"] = "secret-gh-token"
+                os.environ["GH_TOKEN"] = "secret-cli-token"
+
+                chk = check_for_updates(
+                    current_version="0.2.3",
+                    cache_path=cache_file,
+                    force=True,
+                    api_base_override=base_url,
+                )
+                self.assertTrue(chk["ok"])
+                self.assertEqual(seen_auth, [])
+
+                active_tarball["path"] = "/tarballs/oversized.tar.gz"
+                res_big = apply_update(
+                    current_version="0.2.3",
+                    plugin_root=installed_dir,
+                    cache_path=cache_file,
+                    agy_bin_override="",
+                    api_base_override=base_url,
+                )
+                self.assertFalse(res_big["ok"])
+
+                active_tarball["path"] = "/tarballs/mismatch.tar.gz"
+                res_mismatch = apply_update(
+                    current_version="0.2.3",
+                    plugin_root=installed_dir,
+                    cache_path=cache_file,
+                    agy_bin_override="",
+                    api_base_override=base_url,
+                )
+                self.assertFalse(res_mismatch["ok"])
+                self.assertIn("不一致", res_mismatch["error"])
+
+                active_tarball["path"] = "/tarballs/good.tar.gz"
+                res_ok = apply_update(
+                    current_version="0.2.3",
+                    plugin_root=installed_dir,
+                    cache_path=cache_file,
+                    agy_bin_override="",
+                    api_base_override=base_url,
+                )
+                self.assertTrue(res_ok["ok"], res_ok)
+                self.assertFalse(res_ok["validationPerformed"])
+                self.assertEqual(res_ok["validationMethod"], "local_checks_only")
+                self.assertEqual(res_ok["validationStatus"], "skipped_no_agy")
+                self.assertEqual(seen_auth, [])
+            finally:
+                for k, v in old_tokens.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

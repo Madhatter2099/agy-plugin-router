@@ -18,14 +18,22 @@ from lib.state import get_conv_state, get_state_path, locked_state
 
 def _snapshot_plugins(disabled_plugins: list[dict]) -> list[dict]:
     return [
-        {"dir": p["dir"], "displayName": p["displayName"]}
+        {
+            "dir": p["dir"],
+            "dirVerified": bool(p.get("dirVerified", False)),
+            "displayName": p["displayName"],
+        }
         for p in disabled_plugins
     ]
 
 
 def _snapshot_mcps(disabled_mcps: list[dict]) -> list[dict]:
     return [
-        {"name": m["name"], "scope": m.get("scope", "global")}
+        {
+            "id": m.get("id", m["name"]),
+            "name": m["name"],
+            "scope": m.get("scope", "global"),
+        }
         for m in disabled_mcps
     ]
 
@@ -58,6 +66,7 @@ def main() -> None:
             conv["lastObservedStep"] = 0
             conv["lastEffectiveMode"] = mode
             conv["activeTurn"] = {
+                "turnId": "session_start:0",
                 "turnStartStep": 0,
                 "mode": mode,
                 "effectiveTurnMode": mode,

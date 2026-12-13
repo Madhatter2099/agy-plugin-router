@@ -118,31 +118,28 @@ def _build_user_prompt(
             entry["examples"] = p["suggestedPrompts"][:2]
         catalog_items.append(entry)
 
-    mcp_catalog_by_name: dict[str, dict[str, Any]] = {}
+    mcp_name_counts: dict[str, int] = {}
+    for m in disabled_mcps or []:
+        mcp_name_counts[m["name"]] = mcp_name_counts.get(m["name"], 0) + 1
+
     for m in disabled_mcps or []:
         m_name = m["name"]
-        existing = mcp_catalog_by_name.get(m_name)
-        if existing is None:
-            entry = {
-                "id": f"mcp:{m_name}",
-                "name": m_name,
-                "kind": "mcp",
-                "scope": m.get("scope", "global"),
-                "transport": m.get("transport", "stdio"),
-            }
-            if m.get("displayName") and m["displayName"] != m_name:
-                entry["displayName"] = str(m["displayName"])[:80]
-            if m.get("description"):
-                entry["description"] = str(m["description"])[:160]
-            if m.get("toolSummaries"):
-                entry["tools"] = list(m["toolSummaries"][:6])
-            mcp_catalog_by_name[m_name] = entry
-        else:
-            if m.get("description") and not existing.get("description"):
-                existing["description"] = str(m["description"])[:160]
-            if m.get("toolSummaries") and not existing.get("tools"):
-                existing["tools"] = list(m["toolSummaries"][:6])
-    catalog_items.extend(mcp_catalog_by_name.values())
+        m_uid = str(m.get("id") or m_name)
+        cat_id = f"mcp:{m_uid}" if mcp_name_counts.get(m_name, 0) > 1 else f"mcp:{m_name}"
+        entry = {
+            "id": cat_id,
+            "name": m_name,
+            "kind": "mcp",
+            "scope": m.get("scope", "global"),
+            "transport": m.get("transport", "stdio"),
+        }
+        if m.get("displayName") and m["displayName"] != m_name:
+            entry["displayName"] = str(m["displayName"])[:80]
+        if m.get("description"):
+            entry["description"] = str(m["description"])[:160]
+        if m.get("toolSummaries"):
+            entry["tools"] = list(m["toolSummaries"][:6])
+        catalog_items.append(entry)
 
     return (
         "DISABLED CAPABILITIES CATALOG:\n"
@@ -294,41 +291,61 @@ def _resolve_match_target(
     raw_name: str,
     raw_kind: str,
     plugin_by_dir: dict[str, dict[str, Any]],
-    mcp_by_name: dict[str, dict[str, Any]],
-) -> tuple[str, str, str]:
-    """Resolve candidate match with strict prefixed ID -> explicit kind -> bare fallback."""
+    mcp_by_id: dict[str, dict[str, Any]],
+    mcp_unique_by_name: dict[str, dict[str, Any]],
+    mcp_all_names: set[str],
+) -> tuple[str, str, str, dict[str, Any] | None]:
+    """Resolve candidate match with strict prefixed ID -> explicit kind -> unambiguous bare fallback."""
     if raw_id.startswith("plugin:"):
         p_dir = raw_id[7:].strip()
         if p_dir in plugin_by_dir:
-            return ("plugin", p_dir, plugin_by_dir[p_dir]["displayName"])
-        return ("", "", "")
+            return ("plugin", p_dir, plugin_by_dir[p_dir]["displayName"], plugin_by_dir[p_dir])
+        return ("", "", "", None)
     if raw_id.startswith("mcp:"):
-        m_name = raw_id[4:].strip()
-        if m_name in mcp_by_name:
-            return ("mcp", m_name, m_name)
-        return ("", "", "")
+        m_key = raw_id[4:].strip()
+        if m_key in mcp_by_id:
+            m_obj = mcp_by_id[m_key]
+            return ("mcp", str(m_obj.get("id") or m_obj["name"]), m_obj["name"], m_obj)
+        if m_key in mcp_unique_by_name:
+            m_obj = mcp_unique_by_name[m_key]
+            return ("mcp", m_obj["name"], m_obj["name"], m_obj)
+        return ("", "", "", None)
 
     if raw_kind == "plugin":
         cand = raw_dir or raw_id or raw_name
         if cand in plugin_by_dir:
-            return ("plugin", cand, plugin_by_dir[cand]["displayName"])
-        return ("", "", "")
+            return ("plugin", cand, plugin_by_dir[cand]["displayName"], plugin_by_dir[cand])
+        return ("", "", "", None)
     if raw_kind == "mcp":
         cand = raw_name or raw_id or raw_dir
-        if cand in mcp_by_name:
-            return ("mcp", cand, cand)
-        return ("", "", "")
+        if cand in mcp_by_id:
+            m_obj = mcp_by_id[cand]
+            return ("mcp", str(m_obj.get("id") or m_obj["name"]), m_obj["name"], m_obj)
+        if cand in mcp_unique_by_name:
+            m_obj = mcp_unique_by_name[cand]
+            return ("mcp", m_obj["name"], m_obj["name"], m_obj)
+        return ("", "", "", None)
 
     cand = raw_id or raw_dir or raw_name
+    in_plugin = cand in plugin_by_dir
+    in_mcp = (cand in mcp_unique_by_name) or (cand in mcp_by_id) or (cand in mcp_all_names)
+    # Reject bare ambiguous names without prefix or explicit kind when colliding across kinds
+    if in_plugin and in_mcp:
+        return ("", "", "", None)
     if raw_dir and raw_dir in plugin_by_dir and not raw_name:
-        return ("plugin", raw_dir, plugin_by_dir[raw_dir]["displayName"])
-    if raw_name and raw_name in mcp_by_name and not raw_dir and raw_name not in plugin_by_dir:
-        return ("mcp", raw_name, raw_name)
-    if cand in plugin_by_dir:
-        return ("plugin", cand, plugin_by_dir[cand]["displayName"])
-    if cand in mcp_by_name:
-        return ("mcp", cand, cand)
-    return ("", "", "")
+        return ("plugin", raw_dir, plugin_by_dir[raw_dir]["displayName"], plugin_by_dir[raw_dir])
+    if raw_name and raw_name in mcp_unique_by_name and not raw_dir and raw_name not in plugin_by_dir:
+        m_obj = mcp_unique_by_name[raw_name]
+        return ("mcp", m_obj["name"], m_obj["name"], m_obj)
+    if in_plugin:
+        return ("plugin", cand, plugin_by_dir[cand]["displayName"], plugin_by_dir[cand])
+    if cand in mcp_by_id:
+        m_obj = mcp_by_id[cand]
+        return ("mcp", str(m_obj.get("id") or m_obj["name"]), m_obj["name"], m_obj)
+    if cand in mcp_unique_by_name:
+        m_obj = mcp_unique_by_name[cand]
+        return ("mcp", m_obj["name"], m_obj["name"], m_obj)
+    return ("", "", "", None)
 
 
 def classify_intent(
@@ -361,10 +378,14 @@ def classify_intent(
     user_prompt = _build_user_prompt(user_input, disabled_plugins, disabled_mcps=mcps_list)
 
     plugin_by_dir = {p["dir"]: p for p in disabled_plugins}
-    mcp_by_name: dict[str, dict[str, Any]] = {}
+    mcp_by_id: dict[str, dict[str, Any]] = {}
+    mcp_name_counts: dict[str, int] = {}
     for m in mcps_list:
-        if m["name"] not in mcp_by_name or m.get("scope") == "global":
-            mcp_by_name[m["name"]] = m
+        uid = str(m.get("id") or m["name"])
+        mcp_by_id[uid] = m
+        mcp_name_counts[m["name"]] = mcp_name_counts.get(m["name"], 0) + 1
+    mcp_unique_by_name = {m["name"]: m for m in mcps_list if mcp_name_counts.get(m["name"], 0) == 1}
+    mcp_all_names = set(mcp_name_counts.keys())
 
     started = time.monotonic()
     try:
@@ -413,10 +434,23 @@ def classify_intent(
                     "latencyMs": latency_ms,
                 }
 
-            raw_id = str(item.get("id") or "").strip()
-            raw_dir = str(item.get("dir") or "").strip()
-            raw_name = str(item.get("name") or "").strip()
-            raw_kind = str(item.get("kind") or "").strip().lower()
+            for str_field in ("id", "dir", "name", "kind"):
+                raw_field_val = item.get(str_field)
+                if raw_field_val is not None and not isinstance(raw_field_val, str):
+                    return {
+                        "ok": False,
+                        "errorType": "invalid_schema",
+                        "error": f"Classifier match field '{str_field}' must be a string",
+                        "matched": [],
+                        "provider": provider,
+                        "model": model_used,
+                        "latencyMs": latency_ms,
+                    }
+
+            raw_id = (item.get("id") or "").strip()
+            raw_dir = (item.get("dir") or "").strip()
+            raw_name = (item.get("name") or "").strip()
+            raw_kind = (item.get("kind") or "").strip().lower()
             if not (raw_id or raw_dir or raw_name):
                 return {
                     "ok": False,
@@ -427,30 +461,39 @@ def classify_intent(
                     "model": model_used,
                     "latencyMs": latency_ms,
                 }
+            if raw_kind and raw_kind not in {"plugin", "mcp"}:
+                return {
+                    "ok": False,
+                    "errorType": "invalid_schema",
+                    "error": f"Classifier match invalid kind: {raw_kind}",
+                    "matched": [],
+                    "provider": provider,
+                    "model": model_used,
+                    "latencyMs": latency_ms,
+                }
+            if (raw_id.startswith("plugin:") and raw_kind == "mcp") or (raw_id.startswith("mcp:") and raw_kind == "plugin"):
+                return {
+                    "ok": False,
+                    "errorType": "invalid_schema",
+                    "error": "Classifier match kind conflicts with prefixed id",
+                    "matched": [],
+                    "provider": provider,
+                    "model": model_used,
+                    "latencyMs": latency_ms,
+                }
 
             raw_conf = item.get("confidence")
-            if isinstance(raw_conf, bool):
+            if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
                 return {
                     "ok": False,
                     "errorType": "invalid_schema",
-                    "error": "Classifier confidence must be numeric, not boolean",
+                    "error": "Classifier confidence must be a JSON number",
                     "matched": [],
                     "provider": provider,
                     "model": model_used,
                     "latencyMs": latency_ms,
                 }
-            try:
-                conf = float(raw_conf)
-            except (TypeError, ValueError):
-                return {
-                    "ok": False,
-                    "errorType": "invalid_schema",
-                    "error": "Classifier match missing numeric confidence",
-                    "matched": [],
-                    "provider": provider,
-                    "model": model_used,
-                    "latencyMs": latency_ms,
-                }
+            conf = float(raw_conf)
             if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
                 return {
                     "ok": False,
@@ -465,26 +508,36 @@ def classify_intent(
             if conf < threshold:
                 continue
 
-            target_kind, target_key, display_name = _resolve_match_target(
-                raw_id, raw_dir, raw_name, raw_kind, plugin_by_dir, mcp_by_name
+            target_kind, target_key, display_name, matched_obj = _resolve_match_target(
+                raw_id,
+                raw_dir,
+                raw_name,
+                raw_kind,
+                plugin_by_dir,
+                mcp_by_id,
+                mcp_unique_by_name,
+                mcp_all_names,
             )
-            if not target_kind:
+            if not target_kind or matched_obj is None:
                 continue
 
             canonical_id = f"{target_kind}:{target_key}"
+            raw_reason = item.get("reason")
+            reason_str = raw_reason.strip()[:140] if isinstance(raw_reason, str) else ""
             entry_out: dict[str, Any] = {
                 "id": canonical_id,
                 "kind": target_kind,
                 "displayName": display_name,
                 "confidence": round(conf, 3),
-                "reason": str(item.get("reason") or "").strip()[:140],
+                "reason": reason_str,
             }
             if target_kind == "plugin":
                 entry_out["dir"] = target_key
-                entry_out["dirVerified"] = bool(plugin_by_dir[target_key].get("dirVerified", True))
+                entry_out["dirVerified"] = bool(matched_obj.get("dirVerified", False))
             else:
-                entry_out["name"] = target_key
-                entry_out["scope"] = mcp_by_name[target_key].get("scope", "global")
+                entry_out["targetId"] = str(matched_obj.get("id") or matched_obj["name"])
+                entry_out["name"] = matched_obj["name"]
+                entry_out["scope"] = matched_obj.get("scope", "global")
             candidates.append(entry_out)
 
         candidates.sort(key=lambda m: m["confidence"], reverse=True)

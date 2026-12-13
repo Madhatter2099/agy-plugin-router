@@ -21,10 +21,12 @@ from lib.config import (
     update_persisted_config,
 )
 from lib.inventory import (
+    _sanitize_mcp_display_target,
     discover_plugins,
     discover_standalone_mcps,
     discover_standalone_skills,
 )
+from lib.updater import get_disk_plugin_version
 
 PLUGIN_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
@@ -43,6 +45,20 @@ def find_agy_binary() -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def _split_workspace_env(raw: str) -> list[str]:
+    out: list[str] = []
+    for chunk in raw.splitlines():
+        for semi_part in chunk.split(";"):
+            cleaned = semi_part.strip()
+            if not cleaned:
+                continue
+            for item in re.split(r":(?!//)", cleaned):
+                part = item.strip()
+                if part:
+                    out.append(part)
+    return out
 
 
 def resolve_workspace_paths(explicit_paths: list[str] | None = None) -> list[str]:
@@ -65,17 +81,7 @@ def resolve_workspace_paths(explicit_paths: list[str] | None = None) -> list[str
                         continue
                 except Exception:
                     pass
-            if "file://" in raw:
-                for part in re.split(r"(?:\r?\n|;|:(?=file://))", raw):
-                    cleaned_part = part.strip()
-                    if not cleaned_part:
-                        continue
-                    if cleaned_part.startswith("file://"):
-                        candidates.append(cleaned_part)
-                    else:
-                        candidates.extend(sub.strip() for sub in cleaned_part.split(os.pathsep) if sub.strip())
-            else:
-                candidates.extend(part.strip() for part in raw.split(os.pathsep) if part.strip())
+            candidates.extend(_split_workspace_env(raw))
 
     if not candidates:
         try:
@@ -255,7 +261,10 @@ def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[s
             m = re.match(r"^\s*([A-Za-z0-9._:@/-]+)\s*:\s*(.+?)\s*(?:\((disabled|enabled)\))?\s*$", line, re.IGNORECASE)
             if not m:
                 continue
-            name, target, state_word = m.group(1), m.group(2), (m.group(3) or "").lower()
+            name, raw_target, state_word = m.group(1), m.group(2), (m.group(3) or "").lower()
+            is_http = raw_target.startswith(("http://", "https://"))
+            cmd_head = raw_target.split()[0] if (not is_http and raw_target.split()) else ""
+            safe_target = _sanitize_mcp_display_target(raw_target if is_http else "", cmd_head)
             parsed.append(
                 {
                     "id": f"global:{name}",
@@ -263,8 +272,8 @@ def _reconcile_mcp_via_cli(standalone_mcps: list[dict[str, Any]]) -> list[dict[s
                     "displayName": name,
                     "description": "",
                     "scope": "global",
-                    "transport": "http" if target.startswith(("http://", "https://")) else "stdio",
-                    "target": target[:100],
+                    "transport": "http" if is_http else "stdio",
+                    "target": safe_target,
                     "disabled": state_word == "disabled",
                     "configPath": "~/.gemini/config/mcp_config.json",
                     "shadowsGlobal": False,
@@ -326,9 +335,19 @@ def collect_dashboard_snapshot(
         dir_verified = bool(p.get("dirVerified", True))
         is_self = p_dir == "agy-plugin-router"
         is_builtin = bool(p.get("isBuiltin", False))
+        is_global = bool(p.get("isGlobal", True))
         enabled = not bool(p.get("disabled", False))
         routed = (not is_self) and (p_dir not in exclude_dirs)
-        can_toggle = dir_verified and bool(PLUGIN_DIR_RE.match(p_dir)) and (not is_self) and (not is_builtin)
+        can_toggle = dir_verified and is_global and bool(PLUGIN_DIR_RE.match(p_dir)) and (not is_self) and (not is_builtin)
+        blocked_reason = ""
+        if is_self:
+            blocked_reason = "Plugin Router 自身不可在面板内关闭"
+        elif is_builtin:
+            blocked_reason = "内置插件请在 Customizations 页面管理"
+        elif not is_global:
+            blocked_reason = "项目级插件暂不支持通过 CLI 直接切换"
+        elif not dir_verified or not PLUGIN_DIR_RE.match(p_dir):
+            blocked_reason = "未验证真实目录名，暂不可通过 CLI 切换"
         link = f"customization://{p_dir}" if dir_verified else ""
 
         plugins_out.append(
@@ -340,9 +359,10 @@ def collect_dashboard_snapshot(
                 "description": p.get("description", ""),
                 "enabled": enabled,
                 "isBuiltin": is_builtin,
-                "isGlobal": bool(p.get("isGlobal", True)),
+                "isGlobal": is_global,
                 "isSelf": is_self,
                 "canToggle": can_toggle,
+                "toggleBlockedReason": blocked_reason,
                 "routed": routed,
                 "mcpCount": int(p.get("mcpCount", 0)),
                 "mcpNames": list(p.get("mcpNames") or []),
@@ -394,7 +414,7 @@ def collect_dashboard_snapshot(
     standalone_mcps = [
         {
             **m,
-            "routed": m["name"] not in exclude_mcps,
+            "routed": (m["name"] not in exclude_mcps) and (m.get("id") not in exclude_mcps),
         }
         for m in standalone_mcps_raw
     ]
@@ -414,10 +434,14 @@ def collect_dashboard_snapshot(
     skills_total = len(standalone_skills) + len(bundled_skills)
 
     update_cfg = persisted_cfg.get("update", {}) if isinstance(persisted_cfg.get("update"), dict) else {}
+    eff_update_cfg = effective_cfg.get("update", {}) if isinstance(effective_cfg.get("update"), dict) else {}
+    disk_ver = get_disk_plugin_version(Path(__file__).resolve().parent.parent)
 
     return {
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "pluginVersion": PLUGIN_VERSION,
+        "diskPluginVersion": disk_ver,
+        "reloadRequired": disk_ver != PLUGIN_VERSION,
         "discoverySource": inv["source"],
         "workspacePaths": resolved_ws,
         "agyAvailable": find_agy_binary() is not None,
@@ -427,6 +451,11 @@ def collect_dashboard_snapshot(
             "repo": str(update_cfg.get("repo") or DEFAULT_UPDATE_REPO),
             "channel": str(update_cfg.get("channel") or "auto"),
             "autoCheckOnOpen": bool(update_cfg.get("autoCheckOnOpen", True)),
+        },
+        "effectiveUpdate": {
+            "repo": str(eff_update_cfg.get("repo") or DEFAULT_UPDATE_REPO),
+            "channel": str(eff_update_cfg.get("channel") or "auto"),
+            "autoCheckOnOpen": bool(eff_update_cfg.get("autoCheckOnOpen", True)),
         },
         "summary": {
             "pluginsTotal": len(plugins_out),

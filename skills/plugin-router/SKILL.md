@@ -12,10 +12,11 @@ Use the bundled Python CLI at `scripts/cli.py` inside the `agy-plugin-router` pl
 
 ## Resolve CLI Path
 
-Find the installed plugin script path (prefer global plugin path, or workspace `.agents/plugins/agy-plugin-router`):
+Find the installed plugin script path (prefer global plugin path, with fallback to project-local `.agents/plugins/agy-plugin-router`):
 
 ```bash
 CLI="$HOME/.gemini/config/plugins/agy-plugin-router/scripts/cli.py"
+[ -f "$CLI" ] || CLI=".agents/plugins/agy-plugin-router/scripts/cli.py"
 ```
 
 ## Interactive Control Center UI
@@ -49,16 +50,16 @@ When the user asks to open the Plugin Router panel/dashboard or manage plugins, 
    python3 "$CLI" update --check
    python3 "$CLI" update
    ```
-   Checks GitHub Releases (or `main` branch fallback) with a 6-hour cache and applies verified updates atomically while keeping `config.json` intact.
+   Checks GitHub Releases (or `main` branch fallback) with a 6-hour cache and applies same-filesystem verified updates (running `agy plugin validate --strict` when `agy` is installed) while keeping `config.json` intact.
 
 5. **Configure Classifier Mode (Mode B)**:
-   - **Gemini API**:
+   Prefer entering API keys inside the **Control Center UI** or passing `AGY_ROUTER_API_KEY` via environment variables rather than shell history arguments:
+   - **Gemini / OpenAI-compatible API (interactive UI or env var)**:
      ```bash
-     python3 "$CLI" configure --mode classifier --provider gemini --api-key "<KEY>" --model gemini-2.5-flash-lite
-     ```
-   - **OpenAI-compatible API**:
-     ```bash
-     python3 "$CLI" configure --mode classifier --provider openai --api-key "<KEY>" --base-url "https://api.openai.com/v1" --model gpt-4o-mini
+     export AGY_ROUTER_API_KEY="<KEY>"
+     python3 "$CLI" configure --mode classifier --provider gemini --model gemini-2.5-flash-lite
+     # Or OpenAI-compatible:
+     python3 "$CLI" configure --mode classifier --provider openai --base-url "https://api.openai.com/v1" --model gpt-4o-mini
      ```
    - **Local Ollama**:
      ```bash

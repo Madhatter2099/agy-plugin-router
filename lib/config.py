@@ -19,6 +19,10 @@ from lib import DEFAULT_UPDATE_REPO
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+
+class ConfigReadError(ValueError):
+    """Raised when an existing config.json cannot be parsed under strict read mode."""
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",  # "auto" | "native" | "classifier"
     "native": {
@@ -246,23 +250,27 @@ def _normalize_config_shape(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def load_persisted_config(config_path: Path | None = None) -> dict[str, Any]:
+def load_persisted_config(config_path: Path | None = None, strict: bool = False) -> dict[str, Any]:
     """Load persisted disk configuration merged with defaults (no env overrides)."""
     path = config_path or get_config_path()
     raw_obj: dict[str, Any] = {}
-    try:
-        if path.is_file():
+    if path.is_file():
+        try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                raw_obj = loaded
-    except Exception:
-        pass
+        except Exception as exc:
+            if strict:
+                raise ConfigReadError(f"配置文件无法解析（已阻止覆盖）: {path} ({exc})") from exc
+            loaded = None
+        if isinstance(loaded, dict):
+            raw_obj = loaded
+        elif strict and loaded is not None:
+            raise ConfigReadError(f"配置文件根节点必须为 JSON 对象（已阻止覆盖）: {path}")
     return _normalize_config_shape(raw_obj)
 
 
 def load_effective_config(config_path: Path | None = None) -> dict[str, Any]:
     """Load persisted configuration and apply runtime environment overrides."""
-    persisted = load_persisted_config(config_path=config_path)
+    persisted = load_persisted_config(config_path=config_path, strict=False)
     return _apply_env_overrides(persisted)
 
 
@@ -278,7 +286,7 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2, ensure_ascii=False)
+            json.dump(cfg, fh, indent=2, ensure_ascii=False, allow_nan=False)
             fh.write("\n")
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
@@ -295,6 +303,7 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
 def update_persisted_config(
     mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
     config_path: Path | None = None,
+    allow_corrupt_overwrite: bool = False,
 ) -> dict[str, Any]:
     """Mutate ONLY disk-persisted config under advisory lock (never writing env overrides)."""
     path = config_path or get_config_path()
@@ -313,7 +322,7 @@ def update_persisted_config(
             lock_handle = None
 
     try:
-        persisted = load_persisted_config(config_path=path)
+        persisted = load_persisted_config(config_path=path, strict=not allow_corrupt_overwrite)
         maybe_new = mutator(persisted)
         updated = _normalize_config_shape(maybe_new if isinstance(maybe_new, dict) else persisted)
         save_config(updated, config_path=path)

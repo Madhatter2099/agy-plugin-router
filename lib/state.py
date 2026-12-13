@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -71,15 +72,25 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 
 @contextmanager
-def locked_state(path: Path) -> Iterator[dict[str, Any]]:
-    """Load and atomically persist state under an advisory file lock."""
+def locked_state(path: Path, lock_timeout_sec: float = 1.0) -> Iterator[dict[str, Any]]:
+    """Load and atomically persist state under a bounded-wait advisory file lock."""
     lock_handle = None
+    lock_acquired = fcntl is None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if fcntl is not None:
             lock_path = path.with_suffix(".lock")
             lock_handle = open(lock_path, "a+", encoding="utf-8")
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + max(0.05, float(lock_timeout_sec))
+            while True:
+                try:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
     except Exception:
         if lock_handle is not None:
             try:
@@ -92,13 +103,14 @@ def locked_state(path: Path) -> Iterator[dict[str, Any]]:
     before_dump = json.dumps(state, sort_keys=True, ensure_ascii=False)
     try:
         yield state
-        after_dump = json.dumps(state, sort_keys=True, ensure_ascii=False)
-        if after_dump != before_dump:
-            save_state(path, state)
+        if lock_acquired:
+            after_dump = json.dumps(state, sort_keys=True, ensure_ascii=False)
+            if after_dump != before_dump:
+                save_state(path, state)
     finally:
         if lock_handle is not None:
             try:
-                if fcntl is not None:
+                if fcntl is not None and lock_acquired:
                     fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
                 lock_handle.close()
             except Exception:
@@ -120,6 +132,7 @@ def get_conv_state(state: dict[str, Any], conv_id: str) -> dict[str, Any]:
             "lastObservedStep": 0,
             "lastEffectiveMode": "native",
             "activeTurn": {
+                "turnId": "",
                 "turnStartStep": 0,
                 "mode": "native",
                 "effectiveTurnMode": "native",

@@ -17,7 +17,13 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
-from lib.config import DEFAULT_CONFIG, REPO_RE, load_effective_config, update_persisted_config
+from lib.config import (
+    DEFAULT_CONFIG,
+    REPO_RE,
+    ConfigReadError,
+    load_effective_config,
+    update_persisted_config,
+)
 from lib.controls import (
     collect_dashboard_snapshot,
     resolve_workspace_paths,
@@ -50,12 +56,24 @@ def _load_html_bundle() -> str:
 def _format_summary_text(snapshot: dict[str, Any]) -> str:
     s = snapshot.get("summary", {})
     c = snapshot.get("config", {})
+    ver = snapshot.get("pluginVersion") or PLUGIN_VERSION
+    ui_mode = "UI" if snapshot.get("clientSupportsUi") else "CLI-only"
     lines = [
-        f"Plugin Router Control Center ({c.get('effectiveMode', 'native')} / {c.get('effectiveProvider', 'none')})",
+        f"Plugin Router Control Center v{ver} ({c.get('effectiveMode', 'native')} / {c.get('effectiveProvider', 'none')} | {ui_mode})",
         f"Plugins: {s.get('pluginsOn', 0)} ON / {s.get('pluginsOff', 0)} OFF (total {s.get('pluginsTotal', 0)})",
         f"MCP Servers: {s.get('mcpsOn', 0)} ON / {s.get('mcpsOff', 0)} OFF (total {s.get('mcpsTotal', 0)})",
         f"Skills: {s.get('skillsOn', 0)} active / {s.get('skillsOff', 0)} inactive (total {s.get('skillsTotal', 0)})",
     ]
+    if snapshot.get("reloadRequired"):
+        lines.append(
+            f"Reload required: running v{ver}, installed v{snapshot.get('diskPluginVersion') or ver}."
+        )
+    if not snapshot.get("clientSupportsUi"):
+        lines.append(
+            "Non-UI MCP client detected: app-only mutation tools are disabled; use Antigravity Desktop UI or scripts/cli.py."
+        )
+        if snapshot.get("clientCapSummary"):
+            lines.append(f"Client handshake: {snapshot['clientCapSummary']}")
     if snapshot.get("notice"):
         lines.append(f"Notice: {snapshot['notice']}")
     return "\n".join(lines)
@@ -302,6 +320,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "channel": {"type": "string"},
                     "force_reinstall": {"type": "boolean"},
+                    "expected_version": {"type": "string"},
+                    "expected_repo": {"type": "string"},
+                    "expected_channel": {"type": "string"},
                     "workspace_paths": {"type": "array", "items": {"type": "string"}},
                 },
                 "additionalProperties": False,
@@ -312,6 +333,34 @@ def _tool_definitions() -> list[dict[str, Any]]:
 
 
 _TOOL_DEF_MAP = {t["name"]: t for t in _tool_definitions()}
+_DEFAULT_SESSION: dict[str, Any] = {"clientSupportsUi": False}
+
+
+def _client_supports_mcp_apps_ui(params: dict[str, Any]) -> bool:
+    caps = params.get("capabilities")
+    if not isinstance(caps, dict):
+        return False
+    for ext_key in ("extensions", "experimental"):
+        ext_map = caps.get(ext_key)
+        if isinstance(ext_map, dict):
+            if "io.modelcontextprotocol/ui" in ext_map or "com.google.antigravity/ui" in ext_map:
+                return True
+    return False
+
+
+def _summarize_client_caps(params: dict[str, Any]) -> str:
+    cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+    cname = str(cinfo.get("name") or "unknown")
+    caps = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
+    cap_keys = sorted(str(k) for k in caps.keys())
+    ext = caps.get("extensions") if isinstance(caps.get("extensions"), dict) else {}
+    exp = caps.get("experimental") if isinstance(caps.get("experimental"), dict) else {}
+    parts = [f"client={cname}", f"caps={','.join(cap_keys) or 'none'}"]
+    if ext:
+        parts.append(f"ext={','.join(sorted(str(k) for k in ext.keys()))}")
+    if exp:
+        parts.append(f"exp={','.join(sorted(str(k) for k in exp.keys()))}")
+    return "; ".join(parts)
 
 
 def _validate_known_properties(name: str, args: dict[str, Any]) -> None:
@@ -326,17 +375,31 @@ def _validate_known_properties(name: str, args: dict[str, Any]) -> None:
             raise InvalidParamsError(f"Unknown parameter(s) for '{name}': {', '.join(unknown)}")
 
 
-def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _handle_tool_call(name: str, args: dict[str, Any], session: dict[str, Any] | None = None) -> dict[str, Any]:
     _validate_known_properties(name, args)
     inc_flag = _optional_bool(args, "include_builtin")
     ws_paths = _optional_workspace_paths(args)
+    client_supports_ui = bool((session or {}).get("clientSupportsUi", False))
 
     if name in {"open_plugin_router", "router_get_snapshot"}:
-        return _tool_ok(collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag))
+        snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        snap["clientSupportsUi"] = client_supports_ui
+        if not client_supports_ui and (session or {}).get("clientCapSummary"):
+            snap["clientCapSummary"] = str((session or {})["clientCapSummary"])
+        return _tool_ok(snap)
 
     if name == "router_toggle_plugin":
         p_dir = _require_str(args, "plugin_dir")
         target_enabled = _require_bool(args, "enabled")
+        pre_snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        pre_snap["clientSupportsUi"] = client_supports_ui
+        matched_pre = next((p for p in pre_snap.get("plugins", []) if p["dir"] == p_dir), None)
+        if matched_pre is None or not matched_pre.get("canToggle"):
+            msg = str((matched_pre or {}).get("toggleBlockedReason") or f"未发现或不可切换的插件：{p_dir}")
+            pre_snap["notice"] = msg
+            pre_snap["noticeLevel"] = "warning"
+            return _tool_err(msg, pre_snap)
+
         res = toggle_plugin(p_dir, target_enabled)
         if not res.get("ok"):
             snap = collect_dashboard_snapshot(
@@ -345,9 +408,11 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 notice=str(res.get("error") or "切换插件状态失败"),
                 notice_level="error",
             )
+            snap["clientSupportsUi"] = client_supports_ui
             return _tool_err(str(res.get("error") or "切换插件状态失败"), snap)
 
         snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        snap["clientSupportsUi"] = client_supports_ui
         matched = next((p for p in snap.get("plugins", []) if p["dir"] == p_dir), None)
         action_label = "开启" if target_enabled else "关闭"
         if matched is None:
@@ -371,10 +436,19 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         srv_name = _require_str(args, "server_name")
         target_enabled = _require_bool(args, "enabled")
         pre_snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        pre_snap["clientSupportsUi"] = client_supports_ui
         matching_entries = [m for m in pre_snap.get("standaloneMcps", []) if m["name"] == srv_name]
         global_entry = next((m for m in matching_entries if m.get("scope") == "global"), None)
-        if matching_entries and global_entry is None:
-            msg = f"工作区级独立 MCP `{srv_name}` 暂不支持通过 agy CLI 切换，请在项目 `.agents/mcp_config.json` 中修改。"
+        if not matching_entries:
+            msg = f"未发现可切换的独立 MCP：{srv_name}"
+            pre_snap["notice"] = msg
+            pre_snap["noticeLevel"] = "warning"
+            return _tool_err(msg, pre_snap)
+        if global_entry is None or not global_entry.get("canToggle"):
+            msg = str(
+                (matching_entries[0] or {}).get("toggleBlockedReason")
+                or f"工作区级独立 MCP `{srv_name}` 暂不支持通过 agy CLI 切换，请在项目 `.agents/mcp_config.json` 中修改。"
+            )
             pre_snap["notice"] = msg
             pre_snap["noticeLevel"] = "warning"
             return _tool_err(msg, pre_snap)
@@ -387,9 +461,11 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 notice=str(res.get("error") or "切换 MCP 状态失败"),
                 notice_level="error",
             )
+            snap["clientSupportsUi"] = client_supports_ui
             return _tool_err(str(res.get("error") or "切换 MCP 状态失败"), snap)
 
         snap = collect_dashboard_snapshot(workspace_paths=ws_paths, include_builtin=inc_flag)
+        snap["clientSupportsUi"] = client_supports_ui
         matched = next(
             (m for m in snap.get("standaloneMcps", []) if m["name"] == srv_name and m.get("scope") == "global"),
             None,
@@ -415,7 +491,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "router_toggle_routing":
         p_dir = _require_str(args, "plugin_dir")
         routed = _require_bool(args, "routed")
-        res = toggle_plugin_routing(p_dir, routed)
+        try:
+            res = toggle_plugin_routing(p_dir, routed)
+        except ConfigReadError as exc:
+            return _tool_err(str(exc))
         if not res.get("ok"):
             return _tool_err(str(res.get("error") or "更新按需路由配置失败"))
         notice = f"已将插件 {p_dir} {'纳入' if routed else '排除出'}按需路由。"
@@ -425,12 +504,16 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             notice=notice,
             notice_level="success",
         )
+        snap["clientSupportsUi"] = client_supports_ui
         return _tool_ok(snap)
 
     if name == "router_toggle_mcp_routing":
         srv_name = _require_str(args, "server_name")
         routed = _require_bool(args, "routed")
-        res = toggle_mcp_routing(srv_name, routed)
+        try:
+            res = toggle_mcp_routing(srv_name, routed)
+        except ConfigReadError as exc:
+            return _tool_err(str(exc))
         if not res.get("ok"):
             return _tool_err(str(res.get("error") or "更新独立 MCP 路由配置失败"))
         notice = f"已将独立 MCP {srv_name} {'纳入' if routed else '排除出'}按需路由。"
@@ -440,49 +523,99 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             notice=notice,
             notice_level="success",
         )
+        snap["clientSupportsUi"] = client_supports_ui
         return _tool_ok(snap)
 
     if name == "router_save_config":
         reset_flag = _optional_bool(args, "reset")
+        clear_key_flag = _optional_bool(args, "clear_api_key")
+        render_md_flag = _optional_bool(args, "render_user_markdown")
+        guard_flag = _optional_bool(args, "guard_enabled")
+        auto_check_flag = _optional_bool(args, "update_auto_check")
+
+        validated_updates: dict[str, Any] = {}
+        if "mode" in args:
+            if not isinstance(args.get("mode"), str):
+                raise InvalidParamsError("Parameter 'mode' must be a string")
+            mode = args["mode"].strip().lower()
+            if mode not in {"auto", "native", "classifier"}:
+                raise InvalidParamsError("Parameter 'mode' must be auto, native, or classifier")
+            validated_updates["mode"] = mode
+
+        if "provider" in args:
+            if not isinstance(args.get("provider"), str):
+                raise InvalidParamsError("Parameter 'provider' must be a string")
+            provider = args["provider"].strip().lower()
+            if provider not in {"auto", "gemini", "openai", "ollama"}:
+                raise InvalidParamsError("Parameter 'provider' must be auto, gemini, openai, or ollama")
+            validated_updates["provider"] = provider
+
+        if "api_key" in args and not isinstance(args.get("api_key"), str):
+            raise InvalidParamsError("Parameter 'api_key' must be a string")
+        new_api_key = str(args.get("api_key") or "").strip() if "api_key" in args else ""
+        if clear_key_flag is True and new_api_key:
+            raise InvalidParamsError("Cannot combine 'clear_api_key=true' with a non-empty 'api_key'")
+
+        for arg_k in ("base_url", "model", "ollama_url", "ollama_model"):
+            if arg_k in args:
+                if not isinstance(args[arg_k], str):
+                    raise InvalidParamsError(f"Parameter '{arg_k}' must be a string")
+                validated_updates[arg_k] = args[arg_k].strip()
+
+        if "confidence_threshold" in args:
+            raw_thr = args["confidence_threshold"]
+            if isinstance(raw_thr, bool) or not isinstance(raw_thr, (int, float)):
+                raise InvalidParamsError("Parameter 'confidence_threshold' must be numeric")
+            try:
+                val = float(raw_thr)
+            except (TypeError, ValueError, OverflowError):
+                raise InvalidParamsError("Parameter 'confidence_threshold' must be numeric")
+            if not math.isfinite(val):
+                raise InvalidParamsError("Parameter 'confidence_threshold' must be finite")
+            validated_updates["confidence_threshold"] = round(min(1.0, max(0.0, val)), 2)
+
+        if "refresh_interval_steps" in args:
+            raw_steps = args["refresh_interval_steps"]
+            if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+                raise InvalidParamsError("Parameter 'refresh_interval_steps' must be an integer")
+            validated_updates["refresh_interval_steps"] = max(1, raw_steps)
+
+        if "update_repo" in args:
+            if not isinstance(args["update_repo"], str):
+                raise InvalidParamsError("Parameter 'update_repo' must be a string")
+            repo_val = args["update_repo"].strip() or DEFAULT_UPDATE_REPO
+            if not REPO_RE.match(repo_val):
+                raise InvalidParamsError("Parameter 'update_repo' must use owner/repo format")
+            validated_updates["update_repo"] = repo_val
+
+        if "update_channel" in args:
+            if not isinstance(args["update_channel"], str):
+                raise InvalidParamsError("Parameter 'update_channel' must be a string")
+            ch_val = args["update_channel"].strip().lower()
+            if ch_val not in {"auto", "release", "main"}:
+                raise InvalidParamsError("Parameter 'update_channel' must be auto, release, or main")
+            validated_updates["update_channel"] = ch_val
+
         if reset_flag is True:
-            update_persisted_config(lambda _old: copy.deepcopy(DEFAULT_CONFIG))
+            update_persisted_config(lambda _old: copy.deepcopy(DEFAULT_CONFIG), allow_corrupt_overwrite=True)
             snap = collect_dashboard_snapshot(
                 workspace_paths=ws_paths,
                 include_builtin=inc_flag,
                 notice="已重置 Plugin Router 持久化配置为默认值。",
                 notice_level="success",
             )
+            snap["clientSupportsUi"] = client_supports_ui
             return _tool_ok(snap)
 
-        clear_key_flag = _optional_bool(args, "clear_api_key")
-        _optional_bool(args, "render_user_markdown")
-        _optional_bool(args, "guard_enabled")
-        _optional_bool(args, "update_auto_check")
-
         def _mutate_persisted(cfg: dict[str, Any]) -> dict[str, Any]:
-            if "mode" in args:
-                if not isinstance(args.get("mode"), str):
-                    raise InvalidParamsError("Parameter 'mode' must be a string")
-                mode = args["mode"].strip().lower()
-                if mode not in {"auto", "native", "classifier"}:
-                    raise InvalidParamsError("Parameter 'mode' must be auto, native, or classifier")
-                cfg["mode"] = mode
-
-            if "provider" in args:
-                if not isinstance(args.get("provider"), str):
-                    raise InvalidParamsError("Parameter 'provider' must be a string")
-                provider = args["provider"].strip().lower()
-                if provider not in {"auto", "gemini", "openai", "ollama"}:
-                    raise InvalidParamsError("Parameter 'provider' must be auto, gemini, openai, or ollama")
-                cfg["classifier"]["provider"] = provider
-
+            if "mode" in validated_updates:
+                cfg["mode"] = validated_updates["mode"]
+            if "provider" in validated_updates:
+                cfg["classifier"]["provider"] = validated_updates["provider"]
             if clear_key_flag is True:
                 cfg["classifier"]["apiKey"] = ""
-            elif "api_key" in args:
-                if not isinstance(args.get("api_key"), str):
-                    raise InvalidParamsError("Parameter 'api_key' must be a string")
-                if args["api_key"].strip():
-                    cfg["classifier"]["apiKey"] = args["api_key"].strip()
+            elif new_api_key:
+                cfg["classifier"]["apiKey"] = new_api_key
 
             for arg_k, cfg_k in (
                 ("base_url", "baseUrl"),
@@ -490,63 +623,38 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 ("ollama_url", "ollamaUrl"),
                 ("ollama_model", "ollamaModel"),
             ):
-                if arg_k in args:
-                    if not isinstance(args[arg_k], str):
-                        raise InvalidParamsError(f"Parameter '{arg_k}' must be a string")
-                    cfg["classifier"][cfg_k] = args[arg_k].strip()
+                if arg_k in validated_updates:
+                    cfg["classifier"][cfg_k] = validated_updates[arg_k]
 
-            if "confidence_threshold" in args:
-                raw_thr = args["confidence_threshold"]
-                if isinstance(raw_thr, bool) or not isinstance(raw_thr, (int, float)):
-                    raise InvalidParamsError("Parameter 'confidence_threshold' must be numeric")
-                val = float(raw_thr)
-                if not math.isfinite(val):
-                    raise InvalidParamsError("Parameter 'confidence_threshold' must be finite")
-                cfg["classifier"]["confidenceThreshold"] = round(min(1.0, max(0.0, val)), 2)
-
-            if "refresh_interval_steps" in args:
-                raw_steps = args["refresh_interval_steps"]
-                if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
-                    raise InvalidParamsError("Parameter 'refresh_interval_steps' must be an integer")
-                cfg["native"]["refreshIntervalSteps"] = max(1, raw_steps)
-
-            if "render_user_markdown" in args:
-                cfg["classifier"]["renderUserMarkdown"] = _require_bool(args, "render_user_markdown")
-
-            if "guard_enabled" in args:
-                cfg["guard"]["enabled"] = _require_bool(args, "guard_enabled")
-
-            if "include_builtin" in args:
-                cfg["native"]["includeBuiltin"] = _require_bool(args, "include_builtin")
-
-            if "update_repo" in args:
-                if not isinstance(args["update_repo"], str):
-                    raise InvalidParamsError("Parameter 'update_repo' must be a string")
-                repo_val = args["update_repo"].strip() or DEFAULT_UPDATE_REPO
-                if not REPO_RE.match(repo_val):
-                    raise InvalidParamsError("Parameter 'update_repo' must use owner/repo format")
-                cfg.setdefault("update", {})["repo"] = repo_val
-
-            if "update_channel" in args:
-                if not isinstance(args["update_channel"], str):
-                    raise InvalidParamsError("Parameter 'update_channel' must be a string")
-                ch_val = args["update_channel"].strip().lower()
-                if ch_val not in {"auto", "release", "main"}:
-                    raise InvalidParamsError("Parameter 'update_channel' must be auto, release, or main")
-                cfg.setdefault("update", {})["channel"] = ch_val
-
-            if "update_auto_check" in args:
-                cfg.setdefault("update", {})["autoCheckOnOpen"] = _require_bool(args, "update_auto_check")
-
+            if "confidence_threshold" in validated_updates:
+                cfg["classifier"]["confidenceThreshold"] = validated_updates["confidence_threshold"]
+            if "refresh_interval_steps" in validated_updates:
+                cfg["native"]["refreshIntervalSteps"] = validated_updates["refresh_interval_steps"]
+            if render_md_flag is not None:
+                cfg["classifier"]["renderUserMarkdown"] = render_md_flag
+            if guard_flag is not None:
+                cfg["guard"]["enabled"] = guard_flag
+            if inc_flag is not None:
+                cfg["native"]["includeBuiltin"] = inc_flag
+            if "update_repo" in validated_updates:
+                cfg.setdefault("update", {})["repo"] = validated_updates["update_repo"]
+            if "update_channel" in validated_updates:
+                cfg.setdefault("update", {})["channel"] = validated_updates["update_channel"]
+            if auto_check_flag is not None:
+                cfg.setdefault("update", {})["autoCheckOnOpen"] = auto_check_flag
             return cfg
 
-        update_persisted_config(_mutate_persisted)
+        try:
+            update_persisted_config(_mutate_persisted)
+        except ConfigReadError as exc:
+            return _tool_err(str(exc))
         snap = collect_dashboard_snapshot(
             workspace_paths=ws_paths,
             include_builtin=inc_flag,
             notice="已保存 Plugin Router 持久化配置。",
             notice_level="success",
         )
+        snap["clientSupportsUi"] = client_supports_ui
         return _tool_ok(snap)
 
     if name == "router_test_prompt":
@@ -612,12 +720,19 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ch_override = args["channel"].strip().lower()
             if ch_override and ch_override not in {"auto", "release", "main"}:
                 raise InvalidParamsError("Parameter 'channel' must be auto, release, or main")
+        for opt_k in ("expected_version", "expected_repo", "expected_channel"):
+            if opt_k in args and not isinstance(args.get(opt_k), str):
+                raise InvalidParamsError(f"Parameter '{opt_k}' must be a string")
+
         eff_cfg = load_effective_config()
         upd_cfg = eff_cfg.get("update", {}) if isinstance(eff_cfg.get("update"), dict) else {}
         res = apply_update(
             repo=str(upd_cfg.get("repo") or DEFAULT_UPDATE_REPO),
             channel=ch_override or str(upd_cfg.get("channel") or "auto"),
             force_reinstall=force_reinstall,
+            expected_version=str(args.get("expected_version") or ""),
+            expected_repo=str(args.get("expected_repo") or ""),
+            expected_channel=str(args.get("expected_channel") or ""),
             plugin_root=PLUGIN_ROOT,
         )
         return {
@@ -633,35 +748,42 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def handle_rpc_request(req: dict[str, Any]) -> dict[str, Any] | None:
-    """Process one JSON-RPC 2.0 request with strict validation."""
+def _is_valid_req_id(req_id: Any) -> bool:
+    return not isinstance(req_id, bool) and isinstance(req_id, (str, int))
+
+
+def handle_rpc_request(req: dict[str, Any], session: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 request with strict validation and UI capability gating."""
+    active_session = session if session is not None else _DEFAULT_SESSION
     has_id = "id" in req
     req_id = req.get("id")
+    err_id = req_id if (has_id and _is_valid_req_id(req_id)) else None
 
     if req.get("jsonrpc") != "2.0":
-        return _rpc_error(req_id if has_id else None, -32600, "Invalid Request: jsonrpc must be '2.0'")
+        return _rpc_error(err_id, -32600, "Invalid Request: jsonrpc must be '2.0'")
 
     method = req.get("method")
     if not isinstance(method, str) or not method:
-        return _rpc_error(req_id if has_id else None, -32600, "Invalid Request: method must be a non-empty string")
+        return _rpc_error(err_id, -32600, "Invalid Request: method must be a non-empty string")
 
     raw_params = req.get("params")
-    if raw_params is not None and not isinstance(raw_params, dict):
+    if "params" in req and not isinstance(raw_params, dict):
         if not has_id:
             return None
-        return _rpc_error(req_id, -32602, "Invalid params: expected JSON object")
+        return _rpc_error(err_id, -32602, "Invalid params: expected JSON object")
     params = raw_params or {}
 
-    # JSON-RPC notification (no 'id' field)
     if not has_id:
         return None
 
-    if req_id is None:
-        return _rpc_error(None, -32600, "Invalid Request: request id cannot be null")
+    if not _is_valid_req_id(req_id):
+        return _rpc_error(None, -32600, "Invalid Request: request id must be a non-null string or integer")
 
     if method == "initialize":
         client_proto = str(params.get("protocolVersion") or "")
         negotiated = client_proto if client_proto in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        active_session["clientSupportsUi"] = _client_supports_mcp_apps_ui(params)
+        active_session["clientCapSummary"] = _summarize_client_caps(params)
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -682,26 +804,37 @@ def handle_rpc_request(req: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
+        all_tools = _tool_definitions()
+        if active_session.get("clientSupportsUi"):
+            tools_out = all_tools
+        else:
+            tools_out = [t for t in all_tools if t["name"] == "open_plugin_router"]
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"tools": _tool_definitions()},
+            "result": {"tools": tools_out},
         }
 
     if method == "tools/call":
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name.strip():
             return _rpc_error(req_id, -32602, "Invalid params: 'name' must be a non-empty string")
+        if tool_name not in _TOOL_DEF_MAP:
+            return _rpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
+        if tool_name != "open_plugin_router" and not active_session.get("clientSupportsUi"):
+            return _rpc_error(
+                req_id,
+                -32602,
+                f"Tool '{tool_name}' is app-only and disabled for non-UI MCP clients; use Antigravity Desktop UI or scripts/cli.py.",
+            )
         raw_args = params.get("arguments")
-        if raw_args is not None and not isinstance(raw_args, dict):
+        if "arguments" in params and not isinstance(raw_args, dict):
             return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
         args = raw_args or {}
         try:
-            res = _handle_tool_call(tool_name, args)
+            res = _handle_tool_call(tool_name, args, session=active_session)
         except InvalidParamsError as exc:
             return _rpc_error(req_id, -32602, str(exc))
-        except KeyError:
-            return _rpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
         except Exception as exc:
             return _rpc_error(req_id, -32603, f"Internal error: {exc}")
         return {"jsonrpc": "2.0", "id": req_id, "result": res}
@@ -756,6 +889,7 @@ def _write_json_line(obj: dict[str, Any]) -> bool:
 
 
 def main() -> None:
+    session: dict[str, Any] = {"clientSupportsUi": False}
     for line in sys.stdin:
         text = line.strip()
         if not text:
@@ -773,10 +907,11 @@ def main() -> None:
             continue
 
         try:
-            resp = handle_rpc_request(req)
+            resp = handle_rpc_request(req, session=session)
         except Exception as exc:
-            req_id = req.get("id") if "id" in req else None
-            resp = _rpc_error(req_id, -32603, f"Internal error: {exc}")
+            req_id = req.get("id")
+            err_id = req_id if _is_valid_req_id(req_id) else None
+            resp = _rpc_error(err_id, -32603, f"Internal error: {exc}")
 
         if resp is not None:
             if not _write_json_line(resp):

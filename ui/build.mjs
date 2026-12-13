@@ -27,4 +27,4 @@ const html = template
 
 const outPath = resolve(outDir, "dashboard.html");
 writeFileSync(outPath, html, "utf-8");
-console.log(`Built ${outPath} (${html.length} bytes)`);
+console.log(`Built ${outPath} (${Buffer.byteLength(html, "utf8")} bytes)`);

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -18,6 +20,11 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from lib import DEFAULT_UPDATE_REPO, PLUGIN_VERSION
 from lib.config import REPO_RE, get_plugin_data_dir
@@ -35,27 +42,44 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 RUNTIME_FILES = ("plugin.json", "hooks.json", "mcp_config.json", "README.md", "LICENSE")
 RUNTIME_DIRS = ("assets", "rules", "skills", "lib", "scripts")
 REQUIRED_UI_BUNDLE = Path("ui") / "dist" / "dashboard.html"
+ENTRYPOINT_SCRIPTS = (
+    Path("scripts") / "session_start.py",
+    Path("scripts") / "pre_invocation.py",
+    Path("scripts") / "pre_tool_use.py",
+    Path("scripts") / "mcp_server.py",
+    Path("scripts") / "cli.py",
+)
 
 CACHE_TTL_SEC = 6 * 3600
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 400
+MAX_EXTRACTED_FILE_BYTES = 10 * 1024 * 1024
+MAX_EXTRACTED_TOTAL_BYTES = 40 * 1024 * 1024
+MAX_ARCHIVE_DEPTH = 12
 MAX_NOTES_CHARS = 1200
 
 
-def parse_version(raw: str) -> tuple[int, int, int, int, str]:
-    """Parse SemVer strings like 'v0.2.2' or '0.2.2-beta.1' into a sortable tuple."""
+def parse_version(raw: str) -> tuple[int, int, int, int, tuple[tuple[int, Any], ...]]:
+    """Parse SemVer strings (e.g. 'v0.2.3-beta.10') into a SemVer-ordered tuple."""
     cleaned = (raw or "").strip()
     if cleaned.startswith(("v", "V")):
         cleaned = cleaned[1:]
-    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?", cleaned)
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$", cleaned)
     if not m:
-        return (0, 0, 0, 0, "")
+        return (0, 0, 0, 0, ())
     major = int(m.group(1) or 0)
     minor = int(m.group(2) or 0)
     patch = int(m.group(3) or 0)
     prerelease = m.group(4) or ""
-    # Final releases (no prerelease tag) sort after prereleases with equal X.Y.Z
-    is_final = 0 if prerelease else 1
-    return (major, minor, patch, is_final, prerelease)
+    if not prerelease:
+        return (major, minor, patch, 1, ())
+    tokens: list[tuple[int, Any]] = []
+    for part in prerelease.split("."):
+        if part.isdigit():
+            tokens.append((0, int(part)))
+        else:
+            tokens.append((1, part))
+    return (major, minor, patch, 0, tuple(tokens))
 
 
 def compare_versions(a: str, b: str) -> int:
@@ -69,6 +93,19 @@ def compare_versions(a: str, b: str) -> int:
     return 0
 
 
+def get_disk_plugin_version(plugin_root: Path) -> str:
+    """Read the version currently on disk in plugin.json, falling back to PLUGIN_VERSION."""
+    try:
+        raw = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            ver = str(raw.get("version") or "").strip().lstrip("vV")
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return PLUGIN_VERSION
+
+
 def _find_gh_binary() -> str | None:
     found = shutil.which("gh")
     if found:
@@ -79,7 +116,10 @@ def _find_gh_binary() -> str | None:
     return None
 
 
-def _resolve_github_token(allow_gh_cli: bool = False) -> str:
+def _resolve_github_token(allow_gh_cli: bool = False, *, test_base: str = "") -> str:
+    # Strict credential isolation: test endpoints must never read real user credentials
+    if test_base:
+        return ""
     for key in ("AGY_ROUTER_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
         val = os.environ.get(key, "").strip()
         if val:
@@ -121,7 +161,7 @@ def _validate_update_url(url: str, test_base: str = "") -> str:
         if parsed.scheme in {"http", "https"} and host in LOOPBACK_HOSTS and parsed.netloc == tb_parsed.netloc:
             return url
     if parsed.scheme != "https" or host not in ALLOWED_UPDATE_HOSTS:
-        raise ValueError(f"Blocked untrusted update URL: {url}")
+        raise ValueError(f"Blocked untrusted update URL: {host or url}")
     return url
 
 
@@ -201,28 +241,51 @@ def _fetch_json_with_token_fallback(
     test_base: str = "",
 ) -> tuple[int, dict[str, Any]]:
     base_headers = {"Accept": "application/vnd.github+json"}
-    token = _resolve_github_token(allow_gh_cli=False)
-    try:
-        hdrs = dict(base_headers)
-        if token:
-            hdrs["Authorization"] = f"Bearer {token}"
-        status, data = _http_get_bytes(url, headers=hdrs, timeout=timeout, max_bytes=2 * 1024 * 1024, test_base=test_base)
+    if test_base:
+        status, data = _http_get_bytes(url, headers=base_headers, timeout=timeout, max_bytes=2 * 1024 * 1024, test_base=test_base)
         parsed = json.loads(data.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("GitHub response must be a JSON object")
         return (status, parsed)
-    except urllib.error.HTTPError as exc:
-        if exc.code in {401, 403, 404} and not token:
-            gh_token = _resolve_github_token(allow_gh_cli=True)
-            if gh_token:
-                hdrs = dict(base_headers)
-                hdrs["Authorization"] = f"Bearer {gh_token}"
-                status, data = _http_get_bytes(url, headers=hdrs, timeout=timeout, max_bytes=2 * 1024 * 1024, test_base=test_base)
-                parsed = json.loads(data.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise ValueError("GitHub response must be a JSON object")
-                return (status, parsed)
-        raise
+
+    env_token = _resolve_github_token(allow_gh_cli=False, test_base=test_base)
+    attempts: list[str] = []
+    if env_token:
+        attempts.append(env_token)
+    else:
+        attempts.append("")
+
+    last_exc: urllib.error.HTTPError | None = None
+    tried: set[str] = set()
+    idx = 0
+    while idx < len(attempts):
+        tok = attempts[idx]
+        idx += 1
+        if tok in tried:
+            continue
+        tried.add(tok)
+        hdrs = dict(base_headers)
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        try:
+            status, data = _http_get_bytes(url, headers=hdrs, timeout=timeout, max_bytes=2 * 1024 * 1024, test_base=test_base)
+            parsed = json.loads(data.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("GitHub response must be a JSON object")
+            return (status, parsed)
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in {401, 403, 404}:
+                gh_tok = _resolve_github_token(allow_gh_cli=True, test_base=test_base)
+                if gh_tok and gh_tok not in tried and gh_tok not in attempts:
+                    attempts.append(gh_tok)
+                if exc.code in {401, 403} and "" not in tried and "" not in attempts:
+                    attempts.append("")
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Unable to complete GitHub JSON request")
 
 
 def _resolve_plugin_root(plugin_root: Path | None = None) -> Path:
@@ -241,7 +304,7 @@ def _read_cache(cache_path: Path) -> dict[str, Any] | None:
     try:
         if cache_path.is_file():
             obj = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and obj.get("ok") and isinstance(obj.get("latestVersion"), str):
                 return obj
     except Exception:
         pass
@@ -255,7 +318,7 @@ def _write_cache(cache_path: Path, payload: dict[str, Any]) -> None:
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, ensure_ascii=False)
+                json.dump(payload, fh, indent=2, ensure_ascii=False, allow_nan=False)
             os.replace(tmp_path, cache_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -263,10 +326,13 @@ def _write_cache(cache_path: Path, payload: dict[str, Any]) -> None:
         pass
 
 
-def _attach_target_capabilities(result: dict[str, Any], target_root: Path) -> dict[str, Any]:
+def _attach_target_capabilities(result: dict[str, Any], target_root: Path, disk_ver: str) -> dict[str, Any]:
     out = dict(result)
     is_git = (target_root / ".git").exists()
     out["isGitCheckout"] = is_git
+    out["processVersion"] = PLUGIN_VERSION
+    out["diskVersion"] = disk_ver
+    out["reloadRequired"] = disk_ver != PLUGIN_VERSION
     if is_git:
         out["canApply"] = False
         out["applyBlockedReason"] = "当前运行目录为 Git 源码仓库，请改用 git pull && sh install.sh 更新。"
@@ -285,7 +351,8 @@ def _pick_release_download_url(release: dict[str, Any]) -> str:
         if not isinstance(asset, dict):
             continue
         a_name = str(asset.get("name") or "").lower()
-        dl = str(asset.get("browser_download_url") or "").strip()
+        # Prefer GitHub REST asset URL so private-repo Bearer auth + Accept octet-stream works reliably
+        dl = str(asset.get("url") or asset.get("browser_download_url") or "").strip()
         if dl and "agy-plugin-router" in a_name and a_name.endswith((".tar.gz", ".tgz", ".zip")):
             return dl
     tar_url = str(release.get("tarball_url") or "").strip()
@@ -296,8 +363,10 @@ def _pick_release_download_url(release: dict[str, Any]) -> str:
 
 def _sanitize_error(exc: Exception) -> str:
     msg = str(exc)
-    # Strip any query strings or bearer fragments defensively
     msg = re.sub(r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1***", msg)
+    msg = re.sub(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]+\b", "***", msg)
+    msg = re.sub(r"\bAIza[0-9A-Za-z_-]{10,}\b", "***", msg)
+    msg = re.sub(r"([?&](?:token|access_token|key|secret)=)[^&\s]+", r"\1***", msg, flags=re.IGNORECASE)
     return msg
 
 
@@ -306,7 +375,7 @@ def check_for_updates(
     repo: str | None = None,
     channel: str = "auto",
     force: bool = False,
-    current_version: str = PLUGIN_VERSION,
+    current_version: str | None = None,
     plugin_root: Path | None = None,
     cache_path: Path | None = None,
     timeout: float = 6.0,
@@ -314,6 +383,8 @@ def check_for_updates(
 ) -> dict[str, Any]:
     """Check GitHub releases (or main branch manifest) for newer plugin versions."""
     target_root = _resolve_plugin_root(plugin_root)
+    disk_ver = get_disk_plugin_version(target_root)
+    eff_current = (current_version if current_version is not None else disk_ver).strip().lstrip("vV") or PLUGIN_VERSION
     c_path = _resolve_cache_path(cache_path)
     repo_val = (repo or DEFAULT_UPDATE_REPO).strip()
     ch_val = (channel or "auto").strip().lower()
@@ -325,9 +396,10 @@ def check_for_updates(
             {
                 "ok": False,
                 "repo": repo_val,
+                "requestedChannel": ch_val,
                 "channel": ch_val,
-                "currentVersion": current_version,
-                "latestVersion": current_version,
+                "currentVersion": eff_current,
+                "latestVersion": eff_current,
                 "tagName": "",
                 "updateAvailable": False,
                 "status": "error",
@@ -336,6 +408,7 @@ def check_for_updates(
                 "checkedAt": datetime.now(timezone.utc).isoformat(),
             },
             target_root,
+            disk_ver,
         )
 
     try:
@@ -345,9 +418,10 @@ def check_for_updates(
             {
                 "ok": False,
                 "repo": repo_val,
+                "requestedChannel": ch_val,
                 "channel": ch_val,
-                "currentVersion": current_version,
-                "latestVersion": current_version,
+                "currentVersion": eff_current,
+                "latestVersion": eff_current,
                 "tagName": "",
                 "updateAvailable": False,
                 "status": "error",
@@ -356,23 +430,28 @@ def check_for_updates(
                 "checkedAt": datetime.now(timezone.utc).isoformat(),
             },
             target_root,
+            disk_ver,
         )
 
-    if not force:
+    use_persistent_cache = (not test_base) or (cache_path is not None)
+    if not force and use_persistent_cache:
         cached = _read_cache(c_path)
-        if cached and cached.get("ok"):
-            checked_ts = float(cached.get("_checkedEpoch", 0) or 0)
-            age = time.time() - checked_ts
+        if cached:
+            try:
+                raw_ts = cached.get("_checkedEpoch")
+                checked_ts = float(raw_ts) if not isinstance(raw_ts, bool) and raw_ts is not None else -1.0
+            except (TypeError, ValueError):
+                checked_ts = -1.0
+            age = time.time() - checked_ts if math.isfinite(checked_ts) else -1.0
             if (
-                age >= 0
-                and age < CACHE_TTL_SEC
+                0 <= age < CACHE_TTL_SEC
                 and cached.get("repo") == repo_val
                 and cached.get("requestedChannel") == ch_val
-                and cached.get("currentVersion") == current_version
+                and cached.get("currentVersion") == eff_current
             ):
                 res = {k: v for k, v in cached.items() if not k.startswith("_")}
                 res["fromCache"] = True
-                return _attach_target_capabilities(res, target_root)
+                return _attach_target_capabilities(res, target_root, disk_ver)
 
     api_base = test_base or "https://api.github.com"
     raw_base = test_base or "https://raw.githubusercontent.com"
@@ -395,11 +474,11 @@ def check_for_updates(
 
         if release_obj is not None:
             tag_name = str(release_obj.get("tag_name") or "").strip()
-            latest_ver = tag_name.lstrip("vV") or str(release_obj.get("name") or "").lstrip("vV") or current_version
+            latest_ver = tag_name.lstrip("vV") or str(release_obj.get("name") or "").lstrip("vV") or eff_current
             download_url = _pick_release_download_url(release_obj)
             if not download_url:
                 raise ValueError("GitHub Release 缺少可用下载包链接")
-            cmp_res = compare_versions(latest_ver, current_version)
+            cmp_res = compare_versions(latest_ver, eff_current)
             if cmp_res > 0:
                 status_str = "update_available"
             elif cmp_res < 0:
@@ -414,9 +493,10 @@ def check_for_updates(
                 "repo": repo_val,
                 "requestedChannel": ch_val,
                 "channel": resolved_channel,
-                "currentVersion": current_version,
+                "currentVersion": eff_current,
                 "latestVersion": latest_ver,
                 "tagName": tag_name or f"v{latest_ver}",
+                "commitSha": "",
                 "updateAvailable": cmp_res > 0,
                 "status": status_str,
                 "releaseName": str(release_obj.get("name") or tag_name or f"v{latest_ver}"),
@@ -428,10 +508,9 @@ def check_for_updates(
                 "fromCache": False,
             }
         else:
-            # Main branch manifest fallback (or explicit 'main' channel)
             resolved_channel = "main"
             manifest_obj: dict[str, Any] | None = None
-            has_token = bool(_resolve_github_token(allow_gh_cli=False))
+            has_token = bool(_resolve_github_token(allow_gh_cli=False, test_base=test_base))
             contents_url = f"{api_base}/repos/{repo_val}/contents/plugin.json?ref=main"
             if test_base or has_token:
                 try:
@@ -467,7 +546,22 @@ def check_for_updates(
             latest_ver = str(manifest_obj.get("version") or "").strip().lstrip("vV")
             if not latest_ver:
                 raise ValueError("远端 plugin.json 缺少 version 字段")
-            cmp_res = compare_versions(latest_ver, current_version)
+
+            commit_sha = ""
+            try:
+                _, commit_res = _fetch_json_with_token_fallback(
+                    f"{api_base}/repos/{repo_val}/commits/main",
+                    timeout=min(timeout, 3.0),
+                    test_base=test_base,
+                )
+                raw_sha = str(commit_res.get("sha") or "").strip()
+                if re.match(r"^[0-9a-fA-F]{7,40}$", raw_sha):
+                    commit_sha = raw_sha
+            except Exception:
+                commit_sha = ""
+
+            tar_ref = commit_sha or "main"
+            cmp_res = compare_versions(latest_ver, eff_current)
             if cmp_res > 0:
                 status_str = "update_available"
             elif cmp_res < 0:
@@ -479,24 +573,26 @@ def check_for_updates(
                 "repo": repo_val,
                 "requestedChannel": ch_val,
                 "channel": "main",
-                "currentVersion": current_version,
+                "currentVersion": eff_current,
                 "latestVersion": latest_ver,
-                "tagName": "main",
+                "tagName": commit_sha[:7] if commit_sha else "main",
+                "commitSha": commit_sha,
                 "updateAvailable": cmp_res > 0,
                 "status": status_str,
                 "releaseName": f"main 分支（v{latest_ver}）",
                 "releaseNotes": "来自 GitHub main 分支最新清单（当前尚未发布 Release，或已选择 main 通道）。",
                 "htmlUrl": f"https://github.com/{repo_val}",
-                "downloadUrl": f"{api_base}/repos/{repo_val}/tarball/main",
+                "downloadUrl": f"{api_base}/repos/{repo_val}/tarball/{tar_ref}",
                 "publishedAt": "",
                 "checkedAt": now_iso,
                 "fromCache": False,
             }
 
-        cache_payload = dict(result)
-        cache_payload["_checkedEpoch"] = time.time()
-        _write_cache(c_path, cache_payload)
-        return _attach_target_capabilities(result, target_root)
+        if use_persistent_cache:
+            cache_payload = dict(result)
+            cache_payload["_checkedEpoch"] = time.time()
+            _write_cache(c_path, cache_payload)
+        return _attach_target_capabilities(result, target_root, disk_ver)
     except urllib.error.HTTPError as exc:
         msg = f"GitHub 返回 HTTP {exc.code}"
         if exc.code in {401, 403}:
@@ -509,8 +605,8 @@ def check_for_updates(
                 "repo": repo_val,
                 "requestedChannel": ch_val,
                 "channel": ch_val,
-                "currentVersion": current_version,
-                "latestVersion": current_version,
+                "currentVersion": eff_current,
+                "latestVersion": eff_current,
                 "tagName": "",
                 "updateAvailable": False,
                 "status": "error",
@@ -519,6 +615,7 @@ def check_for_updates(
                 "checkedAt": now_iso,
             },
             target_root,
+            disk_ver,
         )
     except Exception as exc:
         return _attach_target_capabilities(
@@ -527,8 +624,8 @@ def check_for_updates(
                 "repo": repo_val,
                 "requestedChannel": ch_val,
                 "channel": ch_val,
-                "currentVersion": current_version,
-                "latestVersion": current_version,
+                "currentVersion": eff_current,
+                "latestVersion": eff_current,
                 "tagName": "",
                 "updateAvailable": False,
                 "status": "error",
@@ -537,6 +634,7 @@ def check_for_updates(
                 "checkedAt": now_iso,
             },
             target_root,
+            disk_ver,
         )
 
 
@@ -547,19 +645,43 @@ def _safe_rel_path(raw_name: str) -> Path:
     parts = [p for p in norm.split("/") if p and p != "."]
     if raw_name.startswith("/") or any(p == ".." for p in parts):
         raise ValueError(f"Unsafe archive entry path: {raw_name}")
+    if len(parts) > MAX_ARCHIVE_DEPTH:
+        raise ValueError(f"Archive path depth exceeds limit ({MAX_ARCHIVE_DEPTH}): {raw_name}")
     return Path(*parts) if parts else Path(".")
+
+
+def _copy_stream_bounded(src: Any, dst_path: Path, remaining_total: int) -> int:
+    written = 0
+    with open(dst_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > MAX_EXTRACTED_FILE_BYTES:
+                raise ValueError(f"Archive entry exceeds per-file size limit ({MAX_EXTRACTED_FILE_BYTES} bytes)")
+            if written > remaining_total:
+                raise ValueError(f"Archive total extracted size exceeds limit ({MAX_EXTRACTED_TOTAL_BYTES} bytes)")
+            dst.write(chunk)
+    return written
 
 
 def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
     dest_res = dest_dir.resolve()
-    is_zip = zipfile.is_zipfile(archive_path)
-    if is_zip:
+    member_count = 0
+    total_extracted = 0
+
+    if zipfile.is_zipfile(archive_path):
         with zipfile.ZipFile(archive_path, "r") as zf:
             for zi in zf.infolist():
-                # Reject symlinks stored in zip unix mode bits
+                member_count += 1
+                if member_count > MAX_ARCHIVE_MEMBERS:
+                    raise ValueError(f"Archive entry count exceeds limit ({MAX_ARCHIVE_MEMBERS})")
                 mode = (zi.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise ValueError(f"Refusing symlink in archive: {zi.filename}")
+                if zi.file_size > MAX_EXTRACTED_FILE_BYTES:
+                    raise ValueError(f"Archive entry exceeds per-file limit ({MAX_EXTRACTED_FILE_BYTES} bytes)")
                 rel = _safe_rel_path(zi.filename)
                 if rel == Path("."):
                     continue
@@ -570,13 +692,22 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
                     target.mkdir(parents=True, exist_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(zi, "r") as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    with zf.open(zi, "r") as src:
+                        total_extracted += _copy_stream_bounded(
+                            src,
+                            target,
+                            MAX_EXTRACTED_TOTAL_BYTES - total_extracted,
+                        )
     else:
         with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
+            for member in tf:
+                member_count += 1
+                if member_count > MAX_ARCHIVE_MEMBERS:
+                    raise ValueError(f"Archive entry count exceeds limit ({MAX_ARCHIVE_MEMBERS})")
                 if not (member.isfile() or member.isdir()):
                     raise ValueError(f"Refusing non-regular entry in tar archive: {member.name}")
+                if member.size > MAX_EXTRACTED_FILE_BYTES:
+                    raise ValueError(f"Archive entry exceeds per-file limit ({MAX_EXTRACTED_FILE_BYTES} bytes)")
                 rel = _safe_rel_path(member.name)
                 if rel == Path("."):
                     continue
@@ -590,8 +721,12 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
                     if src is None:
                         raise ValueError(f"Unable to extract tar member: {member.name}")
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    with src:
+                        total_extracted += _copy_stream_bounded(
+                            src,
+                            target,
+                            MAX_EXTRACTED_TOTAL_BYTES - total_extracted,
+                        )
 
     if (dest_res / "plugin.json").is_file():
         return dest_res
@@ -602,7 +737,7 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> Path:
     raise ValueError("解压包中未找到 plugin.json")
 
 
-def _stage_runtime_tree(src_root: Path, stage_dir: Path) -> None:
+def _stage_runtime_tree(src_root: Path, stage_dir: Path, expected_version: str = "") -> str:
     ui_dst = stage_dir / "ui" / "dist"
     ui_dst.mkdir(parents=True, exist_ok=True)
 
@@ -633,13 +768,30 @@ def _stage_runtime_tree(src_root: Path, stage_dir: Path) -> None:
     manifest_raw = json.loads((stage_dir / "plugin.json").read_text(encoding="utf-8"))
     if not isinstance(manifest_raw, dict) or manifest_raw.get("name") != "agy-plugin-router":
         raise ValueError("更新包 plugin.json 的 name 字段不是 agy-plugin-router")
-    if not str(manifest_raw.get("version") or "").strip():
+    pkg_ver = str(manifest_raw.get("version") or "").strip().lstrip("vV")
+    if not pkg_ver:
         raise ValueError("更新包 plugin.json 缺少 version 字段")
 
-    scripts_dir = stage_dir / "scripts"
-    if scripts_dir.is_dir():
-        for py_file in scripts_dir.glob("*.py"):
-            os.chmod(py_file, 0o755)
+    exp_clean = (expected_version or "").strip().lstrip("vV")
+    if exp_clean and compare_versions(pkg_ver, exp_clean) != 0:
+        raise ValueError(f"更新包版本 ({pkg_ver}) 与检查版本 ({exp_clean}) 不一致")
+
+    init_text = (stage_dir / "lib" / "__init__.py").read_text(encoding="utf-8")
+    m_ver = re.search(r'PLUGIN_VERSION\s*=\s*["\']([^"\']+)["\']', init_text)
+    if not m_ver:
+        raise ValueError("更新包 lib/__init__.py 缺少 PLUGIN_VERSION")
+    lib_ver = m_ver.group(1).strip().lstrip("vV")
+    if compare_versions(lib_ver, pkg_ver) != 0:
+        raise ValueError(f"更新包 lib/__init__.py ({lib_ver}) 与 plugin.json ({pkg_ver}) 版本不一致")
+
+    for script_rel in ENTRYPOINT_SCRIPTS:
+        script_path = stage_dir / script_rel
+        if not script_path.is_file():
+            raise ValueError(f"更新包缺少入口脚本: {script_rel}")
+        compile(script_path.read_text(encoding="utf-8"), str(script_path), "exec")
+        os.chmod(script_path, 0o755)
+
+    return pkg_ver
 
 
 def _find_agy_bin(override: str | None = None) -> str | None:
@@ -681,12 +833,22 @@ def _refresh_mcp_servers_best_effort() -> bool:
         return False
 
 
+def _same_filesystem(path_a: Path, path_b: Path) -> bool:
+    try:
+        return os.stat(path_a).st_dev == os.stat(path_b).st_dev
+    except Exception:
+        return False
+
+
 def apply_update(
     *,
     repo: str | None = None,
     channel: str = "auto",
     force_reinstall: bool = False,
-    current_version: str = PLUGIN_VERSION,
+    current_version: str | None = None,
+    expected_version: str = "",
+    expected_repo: str = "",
+    expected_channel: str = "",
     plugin_root: Path | None = None,
     cache_path: Path | None = None,
     agy_bin_override: str | None = None,
@@ -695,7 +857,16 @@ def apply_update(
 ) -> dict[str, Any]:
     """Download, verify, strictly validate, and atomically apply a GitHub update."""
     target_root = _resolve_plugin_root(plugin_root).resolve()
+    disk_ver = get_disk_plugin_version(target_root)
+    eff_current = (current_version if current_version is not None else disk_ver).strip().lstrip("vV") or PLUGIN_VERSION
     c_path = _resolve_cache_path(cache_path)
+
+    if target_root.is_symlink():
+        return {
+            "ok": False,
+            "updated": False,
+            "error": f"目标路径为符号链接，拒绝覆盖：{target_root}",
+        }
 
     if (target_root / ".git").exists():
         return {
@@ -716,52 +887,103 @@ def apply_update(
             "error": f"目标目录不是有效的 agy-plugin-router 安装目录：{target_root}",
         }
 
-    check = check_for_updates(
-        repo=repo,
-        channel=channel,
-        force=True,
-        current_version=current_version,
-        plugin_root=target_root,
-        cache_path=c_path,
-        timeout=min(timeout, 8.0),
-        api_base_override=api_base_override,
-    )
-    if not check.get("ok"):
-        return {"ok": False, "updated": False, "error": check.get("error") or "检查更新失败", "check": check}
-
-    if not force_reinstall and not check.get("updateAvailable"):
+    if expected_repo and expected_repo.strip() != (repo or DEFAULT_UPDATE_REPO).strip():
         return {
-            "ok": True,
+            "ok": False,
             "updated": False,
-            "alreadyUpToDate": True,
-            "currentVersion": current_version,
-            "latestVersion": check["latestVersion"],
-            "check": check,
+            "error": f"更新仓库与界面展示不一致（预期 {expected_repo}，实际 {repo or DEFAULT_UPDATE_REPO}），请先重新检查更新。",
         }
 
     try:
         test_base = _resolve_test_base(api_base_override)
     except ValueError as exc:
-        return {"ok": False, "updated": False, "error": _sanitize_error(exc), "check": check}
-
-    download_url = str(check.get("downloadUrl") or "")
-    token = _resolve_github_token(allow_gh_cli=True)
-    hdrs: dict[str, str] = {"Accept": "application/octet-stream"}
-    if token:
-        hdrs["Authorization"] = f"Bearer {token}"
+        return {"ok": False, "updated": False, "error": _sanitize_error(exc)}
 
     data_root = c_path.parent
-    staging_parent = data_root / "staging"
-    backup_parent = data_root / "backups"
-    staging_parent.mkdir(parents=True, exist_ok=True)
-    backup_parent.mkdir(parents=True, exist_ok=True)
+    lock_dir = data_root / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_digest = hashlib.sha256(str(target_root).encode("utf-8")).hexdigest()[:12]
+    lock_file = lock_dir / f"update_{lock_digest}.lock"
+    lock_handle = None
+    try:
+        if fcntl is not None:
+            lock_handle = open(lock_file, "a+", encoding="utf-8")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if lock_handle is not None:
+            lock_handle.close()
+        return {"ok": False, "updated": False, "error": "已有另一个更新任务正在执行，请稍后再试。"}
+    except Exception:
+        if lock_handle is not None:
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
+            lock_handle = None
 
-    stage_dir = Path(tempfile.mkdtemp(prefix="stage_", dir=str(staging_parent)))
-    backup_dir = backup_parent / f"bak_{os.getpid()}_{int(time.time())}"
+    use_persistent_cache = (not test_base) or (cache_path is not None)
+    if _same_filesystem(target_root.parent, data_root):
+        staging_parent = data_root / "staging"
+        backup_parent = data_root / "backups"
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        backup_parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix="stage_", dir=str(staging_parent)))
+        backup_dir = backup_parent / f"bak_{os.getpid()}_{int(time.time())}"
+    else:
+        stage_dir = target_root.parent / f".agy-plugin-router.stage.{os.getpid()}"
+        backup_dir = target_root.parent / f".agy-plugin-router.bak.{os.getpid()}"
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
     moved_old = False
     installed_new = False
+    check: dict[str, Any] = {}
 
     try:
+        check = check_for_updates(
+            repo=repo,
+            channel=channel,
+            force=True,
+            current_version=eff_current,
+            plugin_root=target_root,
+            cache_path=c_path,
+            timeout=min(timeout, 8.0),
+            api_base_override=api_base_override,
+        )
+        if not check.get("ok"):
+            return {"ok": False, "updated": False, "error": check.get("error") or "检查更新失败", "check": check}
+
+        if expected_version and check.get("latestVersion") != expected_version.strip().lstrip("vV"):
+            return {
+                "ok": False,
+                "updated": False,
+                "error": f"远端版本已变化（展示 {expected_version}，当前检查 {check.get('latestVersion')}），已取消本次应用，请重新检查。",
+                "check": check,
+            }
+        if expected_channel and check.get("channel") != expected_channel.strip().lower():
+            return {
+                "ok": False,
+                "updated": False,
+                "error": f"远端更新来源已变化（展示 {expected_channel}，实际 {check.get('channel')}），已取消本次应用。",
+                "check": check,
+            }
+
+        if not force_reinstall and not check.get("updateAvailable"):
+            return {
+                "ok": True,
+                "updated": False,
+                "alreadyUpToDate": True,
+                "currentVersion": eff_current,
+                "latestVersion": check["latestVersion"],
+                "check": check,
+            }
+
+        download_url = str(check.get("downloadUrl") or "")
+        token = _resolve_github_token(allow_gh_cli=True, test_base=test_base)
+        hdrs: dict[str, str] = {"Accept": "application/octet-stream"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+
         try:
             _, archive_bytes = _http_get_bytes(
                 download_url,
@@ -772,7 +994,6 @@ def apply_update(
             )
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403, 404} and token:
-                # Retry without Authorization for public downloads if stale token fails
                 _, archive_bytes = _http_get_bytes(
                     download_url,
                     headers={"Accept": "application/octet-stream"},
@@ -791,9 +1012,16 @@ def apply_update(
             extract_dir = dl_path / "extracted"
             extract_dir.mkdir(parents=True, exist_ok=True)
             src_root = _safe_extract_archive(archive_file, extract_dir)
-            _stage_runtime_tree(src_root, stage_dir)
+            staged_ver = _stage_runtime_tree(
+                src_root,
+                stage_dir,
+                expected_version=str(check.get("latestVersion") or ""),
+            )
 
         agy_bin = _find_agy_bin(override=agy_bin_override)
+        validation_performed = False
+        validation_method = "local_checks_only"
+        validation_status = "skipped_no_agy"
         if agy_bin:
             proc = subprocess.run(
                 [agy_bin, "plugin", "validate", "--strict", str(stage_dir)],
@@ -804,54 +1032,89 @@ def apply_update(
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                raise ValueError(f"严格校验失败，已保留原版本：{detail}")
+                raise ValueError(f"严格校验失败：{detail}")
+            validation_performed = True
+            validation_method = "agy_strict"
+            validation_status = "passed"
 
-        # Atomic swap using directories outside plugins/
+        # Same-filesystem rename swap
         shutil.move(str(target_root), str(backup_dir))
         moved_old = True
         shutil.move(str(stage_dir), str(target_root))
         installed_new = True
+        if not (target_root / "plugin.json").is_file():
+            raise RuntimeError("替换后未检测到新版 plugin.json")
         shutil.rmtree(backup_dir, ignore_errors=True)
 
-        # Update cache to reflect newly installed version
-        new_ver = str(check.get("latestVersion") or current_version)
         updated_check = dict(check)
-        updated_check["currentVersion"] = new_ver
+        updated_check["currentVersion"] = staged_ver
         updated_check["updateAvailable"] = False
         updated_check["status"] = "up_to_date"
-        cache_payload = dict(updated_check)
-        cache_payload["_checkedEpoch"] = time.time()
-        _write_cache(c_path, cache_payload)
+        if use_persistent_cache:
+            cache_payload = dict(updated_check)
+            cache_payload["_checkedEpoch"] = time.time()
+            _write_cache(c_path, cache_payload)
 
         mcp_refreshed = _refresh_mcp_servers_best_effort()
+        val_note = "" if validation_performed else "（未检测到 agy CLI，仅完成本地结构与语法校验）"
         restart_hint = (
-            "文件已更新并已触发 MCP 刷新：Hooks 下轮对话立即生效；请关闭后重新打开 Plugin Router 面板以加载新版界面。"
-            if mcp_refreshed
-            else "文件已更新：Hooks 下轮对话立即生效；请刷新或重启 Antigravity / 重开控制中心面板以加载新版界面。"
+            f"文件已更新至 v{staged_ver}{val_note}，请关闭并重开 Plugin Router 面板以加载新版界面。"
         )
         return {
             "ok": True,
             "updated": True,
             "alreadyUpToDate": False,
-            "previousVersion": current_version,
-            "newVersion": new_ver,
+            "previousVersion": eff_current,
+            "newVersion": staged_ver,
             "targetDir": str(target_root),
+            "validationPerformed": validation_performed,
+            "validationMethod": validation_method,
+            "validationStatus": validation_status,
             "mcpRefreshed": mcp_refreshed,
+            "reloadRequired": staged_ver != PLUGIN_VERSION,
             "restartHint": restart_hint,
-            "check": _attach_target_capabilities(updated_check, target_root),
+            "check": _attach_target_capabilities(updated_check, target_root, staged_ver),
         }
     except Exception as exc:
-        if moved_old and not installed_new and backup_dir.exists() and not target_root.exists():
-            try:
-                shutil.move(str(backup_dir), str(target_root))
-            except Exception:
-                pass
-        return {
+        rollback_status = "not_needed"
+        backup_preserved = ""
+        if moved_old and not installed_new:
+            if backup_dir.exists() and not target_root.exists():
+                try:
+                    shutil.move(str(backup_dir), str(target_root))
+                    rollback_status = "restored"
+                except Exception:
+                    rollback_status = "failed"
+                    backup_preserved = str(backup_dir)
+            else:
+                rollback_status = "failed"
+                if backup_dir.exists():
+                    backup_preserved = str(backup_dir)
+
+        err_msg = _sanitize_error(exc)
+        if rollback_status == "restored":
+            prefix = "应用更新失败（已自动回滚原版本）"
+        elif rollback_status == "failed":
+            prefix = f"应用更新失败且回滚未完全确认（备份位于 {backup_preserved or backup_dir}）"
+        else:
+            prefix = "应用更新失败（原版本未改动）"
+        out_err: dict[str, Any] = {
             "ok": False,
             "updated": False,
-            "error": f"应用更新失败（已保持原版本）：{_sanitize_error(exc)}",
+            "rollbackStatus": rollback_status,
+            "error": f"{prefix}：{err_msg}",
             "check": check,
         }
+        if backup_preserved:
+            out_err["backupPath"] = backup_preserved
+        return out_err
     finally:
         if stage_dir.exists() and not installed_new:
             shutil.rmtree(stage_dir, ignore_errors=True)
+        if lock_handle is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+            except Exception:
+                pass
